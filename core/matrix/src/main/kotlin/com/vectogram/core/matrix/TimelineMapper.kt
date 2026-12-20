@@ -219,7 +219,7 @@ internal object TimelineMapper {
             roomId = roomId,
             senderId = event.sender,
             senderName = senderName,
-            senderAvatarUrl = MatrixFormatUtils.resolveMxcUrl(homeserverUrl, senderAvatarMxc, 96, 96),
+            senderAvatarUrl = MatrixFormatUtils.resolveMxcUrl(homeserverUrl, senderAvatarMxc, 128, 128),
             isMine = isMine,
             timestamp = event.timestamp.toLong(),
             kind = kind,

@@ -2,12 +2,14 @@ package com.vectogram.client
 
 import android.content.Context
 import com.vectogram.core.matrix.DataStorePreferencesRepository
+import com.vectogram.core.matrix.MatrixMediaInterceptor
 import com.vectogram.core.matrix.RealMatrixClientRepository
 import com.vectogram.core.model.MatrixClientRepository
 import com.vectogram.core.model.PreferencesRepository
 import com.vectogram.core.model.StickerRepository
 import com.vectogram.core.stickers.DefaultStickerRepository
-import okhttp3.Interceptor
+import kotlinx.coroutines.runBlocking
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -43,27 +45,31 @@ class AppContainer(context: Context) {
         )
 
     /**
-     * OkHttpClient for Coil image loading that automatically injects Matrix Bearer token
-     * when fetching authenticated Matrix media endpoints (/_matrix/client/v1/media/...).
+     * OkHttpClient for Coil image loading with:
+     * - Per-host concurrency cap to prevent Matrix 429 rate-limit bursts in large groups
+     * - Bearer auth injection, 429/503/504 backoff retries, thumbnail->download & v1->v3 fallback
+     * - Matrix Rust SDK media fetch fallback when all direct HTTP endpoints fail
      */
     val mediaOkHttpClient: OkHttpClient = baseOkHttpClient.newBuilder()
-        .addInterceptor(
-            Interceptor { chain ->
-                val request = chain.request()
-                val path = request.url.encodedPath
-                val token = realMatrixRepository.currentAccessToken()
-                val shouldAttachAuth = !token.isNullOrBlank() &&
-                    (path.contains("/_matrix/client/v1/media/") || path.contains("/_matrix/media/"))
-                if (shouldAttachAuth && request.header("Authorization") == null) {
-                    chain.proceed(
-                        request.newBuilder()
-                            .header("Authorization", "Bearer $token")
-                            .build(),
-                    )
-                } else {
-                    chain.proceed(request)
-                }
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 6
             },
+        )
+        .addInterceptor(
+            MatrixMediaInterceptor(
+                accessTokenProvider = { realMatrixRepository.currentAccessToken() },
+                sdkFallback = { mxcUrl, width, height ->
+                    runBlocking {
+                        realMatrixRepository.fetchMediaBytesViaSdk(
+                            mxcUrl = mxcUrl,
+                            width = width,
+                            height = height,
+                        )
+                    }
+                },
+            ),
         )
         .build()
 }

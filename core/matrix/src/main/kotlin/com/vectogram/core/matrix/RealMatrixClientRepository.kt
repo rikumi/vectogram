@@ -37,7 +37,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -194,6 +196,11 @@ class RealMatrixClientRepository(
     private val mediaSourcesByMxc = ConcurrentHashMap<String, MediaSource>()
     private val userProfileCache = ConcurrentHashMap<String, MatrixUserProfile>()
     private val roomDetailsCache = ConcurrentHashMap<String, RoomDetails>()
+    private val profileFetchSemaphore = Semaphore(permits = 4)
+    private val sdkMediaFallbackSemaphore = Semaphore(permits = 4)
+    private val attemptedRoomSenderFetches = ConcurrentHashMap.newKeySet<String>()
+    private val attemptedGlobalProfileFetches = ConcurrentHashMap.newKeySet<String>()
+    private val attemptedDirectRoomAvatarFetches = ConcurrentHashMap.newKeySet<String>()
     private var refreshRoomsJob: Job? = null
     private var syncRestartJob: Job? = null
     private var syncRestartAttempts: Int = 0
@@ -212,7 +219,71 @@ class RealMatrixClientRepository(
      * Exposes the active Matrix access token for image loaders (e.g. Coil OkHttp interceptor)
      * that fetch authenticated Matrix media endpoints.
      */
-    fun currentAccessToken(): String? = currentAccessTokenValue
+    fun currentAccessToken(): String? {
+        currentAccessTokenValue?.takeIf { it.isNotBlank() }?.let { return it }
+        val fromClient = runCatching { matrixClient?.session()?.accessToken }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+        if (fromClient != null) {
+            currentAccessTokenValue = fromClient
+        }
+        return fromClient
+    }
+
+    /**
+     * Fetches media bytes through the Matrix Rust SDK as a fallback when direct HTTP requests
+     * fail (e.g. federated media thumbnails, homeserver endpoint quirks, or SDK-cached avatars).
+     */
+    suspend fun fetchMediaBytesViaSdk(
+        mxcUrl: String,
+        width: Int? = null,
+        height: Int? = null,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val client = matrixClient ?: return@withContext null
+        val trimmed = mxcUrl.trim()
+        if (!trimmed.startsWith("mxc://", ignoreCase = true)) return@withContext null
+
+        sdkMediaFallbackSemaphore.withPermit {
+            val existingSource = mediaSourcesByMxc[trimmed]
+            val tempSource = if (existingSource == null) {
+                runCatching { MediaSource.fromUrl(trimmed) }.getOrNull()
+            } else {
+                null
+            }
+            val source = existingSource ?: tempSource ?: return@withPermit null
+            try {
+                if (width != null && height != null && width > 0 && height > 0) {
+                    val w = width.toULong()
+                    val h = height.toULong()
+                    val cachedThumb = runCatching {
+                        client.getCachedMediaThumbnail(source, w, h, false)
+                    }.getOrNull()
+                    if (cachedThumb != null && cachedThumb.isNotEmpty()) {
+                        return@withPermit cachedThumb
+                    }
+                    val fetchedThumb = runCatching {
+                        client.getMediaThumbnail(source, w, h, false)
+                    }.getOrNull()
+                    if (fetchedThumb != null && fetchedThumb.isNotEmpty()) {
+                        return@withPermit fetchedThumb
+                    }
+                }
+                val cachedContent = runCatching {
+                    client.getCachedMediaContent(source)
+                }.getOrNull()
+                if (cachedContent != null && cachedContent.isNotEmpty()) {
+                    return@withPermit cachedContent
+                }
+                runCatching {
+                    client.getMediaContent(source, null)
+                }.getOrNull()?.takeIf { it.isNotEmpty() }
+            } finally {
+                if (tempSource != null) {
+                    runCatching { tempSource.destroy() }
+                }
+            }
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Authentication & Session Lifecycle
@@ -232,6 +303,11 @@ class RealMatrixClientRepository(
                 _authState.value = AuthSessionState.LoggedOut
                 return@withContext false
             }
+
+            // Populate credentials immediately so early image loads can attach Bearer auth
+            currentAccessTokenValue = savedSession.accessToken
+            currentHomeserverUrl = savedSession.homeserverUrl
+            currentUserId = savedSession.userId
 
             runCatching {
                 sessionStorage.ensureDirectories()
@@ -552,7 +628,7 @@ class RealMatrixClientRepository(
                     displayName = profile.displayName?.takeIf { it.isNotBlank() }
                         ?: profile.userId.removePrefix("@").substringBefore(':'),
                     avatarMxcUrl = profile.avatarUrl,
-                    resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, profile.avatarUrl, 96, 96),
+                    resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, profile.avatarUrl, 128, 128),
                 ).also { cacheUserProfile(it) }
             }
             // If user entered a full Matrix ID not returned by directory search, fetch profile directly
@@ -566,8 +642,8 @@ class RealMatrixClientRepository(
                         displayName = directProfile.displayName?.takeIf { it.isNotBlank() }
                             ?: trimmed.removePrefix("@").substringBefore(':'),
                         avatarMxcUrl = directProfile.avatarUrl,
-                        resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, directProfile.avatarUrl, 96, 96),
-                    )
+                        resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, directProfile.avatarUrl, 128, 128),
+                    ).also { cacheUserProfile(it) }
                     return@runCatching listOf(direct) + profiles
                 }
             }
@@ -1607,9 +1683,6 @@ class RealMatrixClientRepository(
     private suspend fun disposeCurrentClientLocked(clearStorage: Boolean) {
         refreshRoomsJob?.cancel()
         refreshRoomsJob = null
-
-        refreshRoomsJob?.cancel()
-        refreshRoomsJob = null
         syncRestartJob?.cancel()
         syncRestartJob = null
         syncRestartAttempts = 0
@@ -1624,6 +1697,9 @@ class RealMatrixClientRepository(
         subscribedRoomIds.clear()
         userProfileCache.clear()
         roomDetailsCache.clear()
+        attemptedRoomSenderFetches.clear()
+        attemptedGlobalProfileFetches.clear()
+        attemptedDirectRoomAvatarFetches.clear()
         roomListMutex.withLock { liveRoomEntries.clear() }
 
         runCatching { syncService?.stop() }
@@ -1905,7 +1981,7 @@ class RealMatrixClientRepository(
                 savedMessagesRoomId = roomId
             }
 
-            val summary = TimelineMapper.mapRoomSummary(
+            var summary = TimelineMapper.mapRoomSummary(
                 roomInfo = info,
                 latestEvent = latestEvent,
                 draftText = draft,
@@ -1913,6 +1989,48 @@ class RealMatrixClientRepository(
                 homeserverUrl = hs,
                 isSavedMessages = isSaved,
             )
+            if (summary.isDirect && summary.avatarMxcUrl.isNullOrBlank()) {
+                var targetUserId = summary.directUserId
+                var fallbackMxc = targetUserId?.let { userProfileCache[it]?.avatarMxcUrl }
+                if (fallbackMxc.isNullOrBlank()) {
+                    val localMembers = runCatching { collectRoomMembers(room.membersNoSync()) }.getOrNull()
+                    val peer = localMembers?.firstOrNull { it.userId != ownId }
+                    if (peer != null) {
+                        if (targetUserId.isNullOrBlank()) {
+                            targetUserId = peer.userId
+                        }
+                        val peerMxc = peer.avatarUrl?.takeIf { it.isNotBlank() }
+                        val peerName = peer.displayName?.takeIf { it.isNotBlank() }
+                            ?: peer.userId.removePrefix("@").substringBefore(':')
+                        cacheUserProfile(
+                            MatrixUserProfile(
+                                userId = peer.userId,
+                                displayName = peerName,
+                                avatarMxcUrl = peerMxc,
+                                resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, peerMxc, 128, 128),
+                            ),
+                        )
+                        fallbackMxc = peerMxc ?: userProfileCache[peer.userId]?.avatarMxcUrl
+                    }
+                }
+                if (!fallbackMxc.isNullOrBlank() || targetUserId != summary.directUserId) {
+                    summary = summary.copy(
+                        directUserId = targetUserId,
+                        avatarMxcUrl = fallbackMxc ?: summary.avatarMxcUrl,
+                        resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, fallbackMxc, 128, 128)
+                            ?: summary.resolvedAvatarUrl,
+                    )
+                }
+                if (summary.avatarMxcUrl.isNullOrBlank() &&
+                    !targetUserId.isNullOrBlank() &&
+                    attemptedDirectRoomAvatarFetches.add(roomId)
+                ) {
+                    val uid = targetUserId
+                    scope.launch {
+                        fetchDirectPeerProfileAsync(room, uid, hs)
+                    }
+                }
+            }
             if (summary.isDirect && !summary.directUserId.isNullOrBlank() && summary.name.isNotBlank()) {
                 cacheUserProfile(
                     MatrixUserProfile(
@@ -2117,6 +2235,7 @@ class RealMatrixClientRepository(
                 timeline = timeline,
                 ownUserId = ownId,
                 homeserverUrl = hs,
+                scope = scope,
                 onMediaSourceDiscovered = { mxc, source -> mediaSourcesByMxc[mxc] = source },
                 onUserProfileDiscovered = ::cacheUserProfile,
                 onReplyDetailsMissing = { eventId ->
@@ -2124,33 +2243,146 @@ class RealMatrixClientRepository(
                         runCatching { timeline.fetchDetailsForEvent(eventId) }
                     }
                 },
+                onSenderProfilesMissing = { missingUserIds ->
+                    fetchMissingSenderProfiles(roomId, room, missingUserIds)
+                },
             )
+            holder.seedFromGlobalCache(userProfileCache)
             val handle = timeline.addListener(holder.listener)
             holder.listenerHandle = handle
             roomTimelines[roomId] = holder
 
-            // Proactively fetch room members so group chat sender names & avatars load immediately
+            // Proactively load local cached room members first (instant, includes left members),
+            // then fetch updated members from the homeserver.
             scope.launch {
+                runCatching {
+                    val cachedMembers = collectRoomMembers(room.membersNoSync())
+                    if (cachedMembers.isNotEmpty()) {
+                        holder.updateMembers(cachedMembers)
+                    }
+                }
                 runCatching { timeline.fetchMembers() }
                 runCatching {
-                    val membersIter = room.members()
-                    val collected = mutableListOf<RoomMember>()
-                    try {
-                        while (true) {
-                            val chunk = membersIter.nextChunk(200u) ?: break
-                            if (chunk.isEmpty()) break
-                            collected.addAll(chunk)
-                        }
-                    } finally {
-                        runCatching { membersIter.destroy() }
-                    }
-                    if (collected.isNotEmpty()) {
-                        holder.updateMembers(collected)
+                    val remoteMembers = collectRoomMembers(room.members())
+                    if (remoteMembers.isNotEmpty()) {
+                        holder.updateMembers(remoteMembers)
                     }
                 }
             }
             holder
         }
+    }
+
+    private suspend fun collectRoomMembers(
+        membersIter: org.matrix.rustcomponents.sdk.RoomMembersIterator,
+    ): List<RoomMember> {
+        val collected = mutableListOf<RoomMember>()
+        try {
+            while (true) {
+                val chunk = membersIter.nextChunk(250u) ?: break
+                if (chunk.isEmpty()) break
+                collected.addAll(chunk)
+            }
+        } finally {
+            runCatching { membersIter.destroy() }
+        }
+        return collected
+    }
+
+    private suspend fun fetchDirectPeerProfileAsync(
+        room: Room,
+        userId: String,
+        homeserverUrl: String?,
+    ) {
+        val updated = resolveMemberOrGlobalProfile(room, userId, homeserverUrl) ?: return
+        if (!updated.avatarMxcUrl.isNullOrBlank()) {
+            scheduleRoomRefresh()
+        }
+    }
+
+    private fun fetchMissingSenderProfiles(
+        roomId: String,
+        room: Room,
+        missingUserIds: List<String>,
+    ) {
+        val holder = roomTimelines[roomId] ?: return
+        val hs = currentHomeserverUrl ?: runCatching { matrixClient?.homeserver() }.getOrNull()
+        val toFetch = ArrayList<String>()
+        val immediateHits = HashMap<String, Pair<String?, String?>>()
+
+        for (userId in missingUserIds) {
+            if (userId.isBlank()) continue
+            val globalCached = userProfileCache[userId]
+            if (globalCached != null && !globalCached.avatarMxcUrl.isNullOrBlank()) {
+                immediateHits[userId] = globalCached.displayName to globalCached.avatarMxcUrl
+                continue
+            }
+            if (attemptedRoomSenderFetches.add("$roomId|$userId")) {
+                toFetch.add(userId)
+            }
+        }
+
+        if (immediateHits.isNotEmpty()) {
+            holder.mergeProfilePairs(immediateHits, debounce = false)
+        }
+
+        for (userId in toFetch) {
+            scope.launch {
+                val resolved = resolveMemberOrGlobalProfile(room, userId, hs) ?: return@launch
+                if (!resolved.avatarMxcUrl.isNullOrBlank() || resolved.displayName.isNotBlank()) {
+                    holder.mergeProfilePairs(
+                        mapOf(userId to (resolved.displayName to resolved.avatarMxcUrl)),
+                        debounce = true,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun resolveMemberOrGlobalProfile(
+        room: Room,
+        userId: String,
+        homeserverUrl: String?,
+    ): MatrixUserProfile? = profileFetchSemaphore.withPermit {
+        val client = matrixClient ?: return@withPermit null
+        var displayName: String? = null
+        var avatarMxc: String? = null
+
+        val roomMember = runCatching { room.member(userId) }.getOrNull()
+        if (roomMember != null) {
+            displayName = roomMember.displayName?.takeIf { it.isNotBlank() }
+            avatarMxc = roomMember.avatarUrl?.takeIf { it.isNotBlank() }
+        }
+        if (avatarMxc.isNullOrBlank()) {
+            avatarMxc = runCatching { room.memberAvatarUrl(userId) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+        }
+        if (displayName.isNullOrBlank()) {
+            displayName = runCatching { room.memberDisplayName(userId) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+        }
+        if (avatarMxc.isNullOrBlank() && attemptedGlobalProfileFetches.add(userId)) {
+            val globalProfile = runCatching { client.getProfile(userId) }.getOrNull()
+            if (globalProfile != null) {
+                if (displayName.isNullOrBlank()) {
+                    displayName = globalProfile.displayName?.takeIf { it.isNotBlank() }
+                }
+                avatarMxc = globalProfile.avatarUrl?.takeIf { it.isNotBlank() }
+            }
+        }
+        if (displayName.isNullOrBlank() && avatarMxc.isNullOrBlank()) {
+            return@withPermit null
+        }
+        val profile = MatrixUserProfile(
+            userId = userId,
+            displayName = displayName ?: userId.removePrefix("@").substringBefore(':'),
+            avatarMxcUrl = avatarMxc,
+            resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(homeserverUrl, avatarMxc, 128, 128),
+        )
+        cacheUserProfile(profile)
+        profile
     }
 
     private fun closeRoomTimeline(roomId: String) {
@@ -2340,16 +2572,105 @@ class RealMatrixClientRepository(
         val timeline: Timeline,
         private val ownUserId: String,
         private val homeserverUrl: String?,
+        private val scope: CoroutineScope,
         private val onMediaSourceDiscovered: (String, MediaSource) -> Unit,
         private val onUserProfileDiscovered: (MatrixUserProfile) -> Unit,
         private val onReplyDetailsMissing: (String) -> Unit,
+        private val onSenderProfilesMissing: (List<String>) -> Unit,
     ) {
         private val lock = Any()
         private val rawItems = mutableListOf<TimelineItem>()
         private val memberProfiles = HashMap<String, Pair<String?, String?>>()
         private val requestedReplyDetails = ConcurrentHashMap.newKeySet<String>()
+        private val requestedSenderProfiles = ConcurrentHashMap.newKeySet<String>()
+        private var debouncedRemapJob: Job? = null
         val messages = MutableStateFlow<List<TimelineMessage>>(emptyList())
         var listenerHandle: TaskHandle? = null
+
+        fun seedFromGlobalCache(globalCache: Map<String, MatrixUserProfile>) {
+            synchronized(lock) {
+                for ((uid, profile) in globalCache) {
+                    val name = profile.displayName.takeIf {
+                        it.isNotBlank() && it != uid.removePrefix("@").substringBefore(':')
+                    }
+                    val avatar = profile.avatarMxcUrl?.takeIf { it.isNotBlank() }
+                    if (name != null || avatar != null) {
+                        mergeProfileLocked(uid, name, avatar)
+                    }
+                }
+            }
+        }
+
+        private fun mergeProfileLocked(userId: String, incomingName: String?, incomingAvatar: String?): Boolean {
+            val cleanName = incomingName?.takeIf { it.isNotBlank() }
+            val cleanAvatar = incomingAvatar?.takeIf { it.isNotBlank() }
+            val existing = memberProfiles[userId]
+            val mergedName = cleanName ?: existing?.first
+            val mergedAvatar = cleanAvatar ?: existing?.second
+            val merged = mergedName to mergedAvatar
+            if (existing != merged) {
+                memberProfiles[userId] = merged
+                return true
+            }
+            return false
+        }
+
+        fun mergeProfilePairs(
+            profiles: Map<String, Pair<String?, String?>>,
+            debounce: Boolean,
+        ) {
+            var changed = false
+            synchronized(lock) {
+                for ((uid, pair) in profiles) {
+                    if (mergeProfileLocked(uid, pair.first, pair.second)) {
+                        changed = true
+                    }
+                }
+                if (!changed || rawItems.isEmpty()) return
+                if (!debounce) {
+                    val mapped = remapLocked()
+                    cacheProfilesFromMessages(mapped)
+                    messages.value = mapped
+                    return
+                }
+            }
+            debouncedRemapJob?.cancel()
+            debouncedRemapJob = scope.launch {
+                delay(120L)
+                val mapped = synchronized(lock) {
+                    if (rawItems.isEmpty()) return@launch
+                    remapLocked()
+                }
+                cacheProfilesFromMessages(mapped)
+                messages.value = mapped
+            }
+        }
+
+        private fun remapLocked(): List<TimelineMessage> {
+            return TimelineMapper.mapTimelineItems(
+                roomId = roomId,
+                items = rawItems,
+                ownUserId = ownUserId,
+                homeserverUrl = homeserverUrl,
+                memberProfiles = HashMap(memberProfiles),
+                onMediaSourceDiscovered = onMediaSourceDiscovered,
+                onReplyDetailsMissing = ::requestReplyDetailsOnce,
+            )
+        }
+
+        private fun detectAndRequestMissingSenders(mapped: List<TimelineMessage>) {
+            val missing = LinkedHashSet<String>()
+            for (msg in mapped) {
+                if (msg.senderAvatarUrl.isNullOrBlank() && msg.senderId.isNotBlank()) {
+                    if (requestedSenderProfiles.add(msg.senderId)) {
+                        missing.add(msg.senderId)
+                    }
+                }
+            }
+            if (missing.isNotEmpty()) {
+                onSenderProfilesMissing(missing.toList())
+            }
+        }
 
         fun snapshotMemberProfiles(hs: String?): List<RoomMemberProfile> = synchronized(lock) {
             memberProfiles.entries.map { (uid, pair) ->
@@ -2411,34 +2732,27 @@ class RealMatrixClientRepository(
             val mapped = synchronized(lock) {
                 var changed = false
                 for (member in members) {
-                    val profile = member.displayName?.takeIf { it.isNotBlank() } to
-                        member.avatarUrl?.takeIf { it.isNotBlank() }
-                    if (memberProfiles[member.userId] != profile) {
-                        memberProfiles[member.userId] = profile
+                    val incomingName = member.displayName?.takeIf { it.isNotBlank() }
+                    val incomingAvatar = member.avatarUrl?.takeIf { it.isNotBlank() }
+                    if (mergeProfileLocked(member.userId, incomingName, incomingAvatar)) {
                         changed = true
                     }
+                    val merged = memberProfiles[member.userId]
                     onUserProfileDiscovered(
                         MatrixUserProfile(
                             userId = member.userId,
-                            displayName = profile.first ?: member.userId.removePrefix("@").substringBefore(':'),
-                            avatarMxcUrl = profile.second,
-                            resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(homeserverUrl, profile.second, 256, 256),
+                            displayName = merged?.first ?: member.userId.removePrefix("@").substringBefore(':'),
+                            avatarMxcUrl = merged?.second,
+                            resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(homeserverUrl, merged?.second, 128, 128),
                         ),
                     )
                 }
                 if (!changed || rawItems.isEmpty()) return
-                TimelineMapper.mapTimelineItems(
-                    roomId = roomId,
-                    items = rawItems,
-                    ownUserId = ownUserId,
-                    homeserverUrl = homeserverUrl,
-                    memberProfiles = HashMap(memberProfiles),
-                    onMediaSourceDiscovered = onMediaSourceDiscovered,
-                    onReplyDetailsMissing = ::requestReplyDetailsOnce,
-                )
+                remapLocked()
             }
             cacheProfilesFromMessages(mapped)
             messages.value = mapped
+            detectAndRequestMissingSenders(mapped)
         }
 
         val listener = object : TimelineListener {
@@ -2502,22 +2816,17 @@ class RealMatrixClientRepository(
                             }
                         }
                     }
-                    TimelineMapper.mapTimelineItems(
-                        roomId = roomId,
-                        items = rawItems,
-                        ownUserId = ownUserId,
-                        homeserverUrl = homeserverUrl,
-                        memberProfiles = HashMap(memberProfiles),
-                        onMediaSourceDiscovered = onMediaSourceDiscovered,
-                        onReplyDetailsMissing = ::requestReplyDetailsOnce,
-                    )
+                    remapLocked()
                 }
                 cacheProfilesFromMessages(mapped)
                 messages.value = mapped
+                detectAndRequestMissingSenders(mapped)
             }
         }
 
         fun close() {
+            debouncedRemapJob?.cancel()
+            debouncedRemapJob = null
             runCatching { listenerHandle?.cancel(); listenerHandle?.destroy() }
             listenerHandle = null
             runCatching { timeline.destroy() }
