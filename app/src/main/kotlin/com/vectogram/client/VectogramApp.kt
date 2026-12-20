@@ -1,6 +1,5 @@
 package com.vectogram.client
 
-import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,13 +15,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavType
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.rememberNavController
-import androidx.navigation.navArgument
 import com.vectogram.core.design.LocalRenderBridgeUserSuffix
+import com.vectogram.core.design.TelegramSlideNavigationHost
 import com.vectogram.core.design.VectogramTheme
+import com.vectogram.core.design.rememberTelegramBackStack
 import com.vectogram.core.model.AppLanguage
 import com.vectogram.core.model.AuthSessionState
 import com.vectogram.feature.auth.AuthViewModel
@@ -41,21 +37,17 @@ import com.vectogram.feature.chats.NewGroupScreen
 import com.vectogram.feature.chats.SettingsScreen
 import com.vectogram.feature.chats.StickerPacksManageScreen
 
-private object VectogramRoutes {
-    const val CHATS = "chats"
-    const val CHAT = "chat/{roomId}"
-    const val ROOM_PROFILE = "room_profile/{roomId}"
-    const val USER_PROFILE = "user_profile/{userId}"
-    const val NEW_CHAT = "new_chat"
-    const val NEW_GROUP = "new_group"
-    const val SETTINGS = "settings"
-    const val SECURITY = "security"
-    const val KEY_RECOVERY = "key_recovery"
-    const val STICKERS = "stickers"
-
-    fun chat(roomId: String): String = "chat/${Uri.encode(roomId)}"
-    fun roomProfile(roomId: String): String = "room_profile/${Uri.encode(roomId)}"
-    fun userProfile(userId: String): String = "user_profile/${Uri.encode(userId)}"
+private sealed interface VectogramRoute {
+    data object Chats : VectogramRoute
+    data class Chat(val roomId: String) : VectogramRoute
+    data class RoomProfile(val roomId: String) : VectogramRoute
+    data class UserProfile(val userId: String) : VectogramRoute
+    data object NewChat : VectogramRoute
+    data object NewGroup : VectogramRoute
+    data object Settings : VectogramRoute
+    data object Security : VectogramRoute
+    data object KeyRecovery : VectogramRoute
+    data object Stickers : VectogramRoute
 }
 
 @Composable
@@ -122,7 +114,7 @@ fun VectogramApp(
                                 onSkipToBackground = { allowSyncInBackground = true },
                             )
                         } else {
-                            AuthenticatedNavHost(
+                            AuthenticatedNavigationHost(
                                 container = container,
                                 authViewModel = authViewModel,
                                 onApplyLanguage = onApplyLanguage,
@@ -131,7 +123,7 @@ fun VectogramApp(
                     }
 
                     is AuthSessionState.Ready -> {
-                        AuthenticatedNavHost(
+                        AuthenticatedNavigationHost(
                             container = container,
                             authViewModel = authViewModel,
                             onApplyLanguage = onApplyLanguage,
@@ -149,12 +141,12 @@ fun VectogramApp(
 }
 
 @Composable
-private fun AuthenticatedNavHost(
+private fun AuthenticatedNavigationHost(
     container: AppContainer,
     authViewModel: AuthViewModel,
     onApplyLanguage: (AppLanguage) -> Unit,
 ) {
-    val navController = rememberNavController()
+    val backStack = rememberTelegramBackStack<VectogramRoute>(VectogramRoute.Chats)
     val chatsViewModel: ChatsViewModel = viewModel(
         factory = ChatsViewModel.factory(
             matrixRepository = container.matrixRepository,
@@ -163,136 +155,117 @@ private fun AuthenticatedNavHost(
         ),
     )
 
-    NavHost(
-        navController = navController,
-        startDestination = VectogramRoutes.CHATS,
-    ) {
-        composable(VectogramRoutes.CHATS) {
-            ChatListScreen(
-                viewModel = chatsViewModel,
-                onOpenRoom = { roomId -> navController.navigate(VectogramRoutes.chat(roomId)) },
-                onOpenNewChat = { navController.navigate(VectogramRoutes.NEW_CHAT) },
-                onOpenNewGroup = { navController.navigate(VectogramRoutes.NEW_GROUP) },
-                onOpenSettings = { navController.navigate(VectogramRoutes.SETTINGS) },
-                onOpenSecurity = { navController.navigate(VectogramRoutes.SECURITY) },
-                onOpenStickers = { navController.navigate(VectogramRoutes.STICKERS) },
-                onLoggedOut = { /* authState automatically transitions to LoggedOut */ },
-            )
-        }
+    TelegramSlideNavigationHost(
+        backStack = backStack,
+        modifier = Modifier.fillMaxSize(),
+    ) { route ->
+        when (route) {
+            VectogramRoute.Chats -> {
+                ChatListScreen(
+                    viewModel = chatsViewModel,
+                    onOpenRoom = { roomId -> backStack.push(VectogramRoute.Chat(roomId)) },
+                    onOpenNewChat = { backStack.push(VectogramRoute.NewChat) },
+                    onOpenNewGroup = { backStack.push(VectogramRoute.NewGroup) },
+                    onOpenSettings = { backStack.push(VectogramRoute.Settings) },
+                    onOpenSecurity = { backStack.push(VectogramRoute.Security) },
+                    onOpenStickers = { backStack.push(VectogramRoute.Stickers) },
+                    onLoggedOut = { /* authState automatically transitions to LoggedOut */ },
+                )
+            }
 
-        composable(
-            route = VectogramRoutes.CHAT,
-            arguments = listOf(navArgument("roomId") { type = NavType.StringType }),
-        ) { backStackEntry ->
-            val encodedRoomId = backStackEntry.arguments?.getString("roomId").orEmpty()
-            val roomId = Uri.decode(encodedRoomId)
-            ChatScreen(
-                roomId = roomId,
-                matrixRepository = container.matrixRepository,
-                stickerRepository = container.stickerRepository,
-                preferencesRepository = container.preferencesRepository,
-                onNavigateBack = { navController.popBackStack() },
-                onOpenSecuritySettings = { navController.navigate(VectogramRoutes.SECURITY) },
-                onOpenRoomProfile = { targetRoomId ->
-                    navController.navigate(VectogramRoutes.roomProfile(targetRoomId))
-                },
-                onOpenUserProfile = { targetUserId ->
-                    navController.navigate(VectogramRoutes.userProfile(targetUserId))
-                },
-            )
-        }
+            is VectogramRoute.Chat -> {
+                ChatScreen(
+                    roomId = route.roomId,
+                    matrixRepository = container.matrixRepository,
+                    stickerRepository = container.stickerRepository,
+                    preferencesRepository = container.preferencesRepository,
+                    onNavigateBack = { backStack.pop() },
+                    onOpenSecuritySettings = { backStack.push(VectogramRoute.Security) },
+                    onOpenRoomProfile = { targetRoomId ->
+                        backStack.push(VectogramRoute.RoomProfile(targetRoomId))
+                    },
+                    onOpenUserProfile = { targetUserId ->
+                        backStack.push(VectogramRoute.UserProfile(targetUserId))
+                    },
+                )
+            }
 
-        composable(
-            route = VectogramRoutes.ROOM_PROFILE,
-            arguments = listOf(navArgument("roomId") { type = NavType.StringType }),
-        ) { backStackEntry ->
-            val roomId = Uri.decode(backStackEntry.arguments?.getString("roomId").orEmpty())
-            RoomProfileScreen(
-                roomId = roomId,
-                matrixRepository = container.matrixRepository,
-                onNavigateBack = { navController.popBackStack() },
-                onOpenMemberProfile = { userId ->
-                    navController.navigate(VectogramRoutes.userProfile(userId))
-                },
-                onLeftRoom = {
-                    navController.popBackStack(VectogramRoutes.CHATS, inclusive = false)
-                },
-            )
-        }
+            is VectogramRoute.RoomProfile -> {
+                RoomProfileScreen(
+                    roomId = route.roomId,
+                    matrixRepository = container.matrixRepository,
+                    onNavigateBack = { backStack.pop() },
+                    onOpenMemberProfile = { userId ->
+                        backStack.push(VectogramRoute.UserProfile(userId))
+                    },
+                    onLeftRoom = { backStack.popToRoot() },
+                )
+            }
 
-        composable(
-            route = VectogramRoutes.USER_PROFILE,
-            arguments = listOf(navArgument("userId") { type = NavType.StringType }),
-        ) { backStackEntry ->
-            val userId = Uri.decode(backStackEntry.arguments?.getString("userId").orEmpty())
-            UserProfileScreen(
-                userId = userId,
-                matrixRepository = container.matrixRepository,
-                onNavigateBack = { navController.popBackStack() },
-                onOpenDirectRoom = { dmRoomId ->
-                    navController.navigate(VectogramRoutes.chat(dmRoomId)) {
-                        popUpTo(VectogramRoutes.CHATS)
-                    }
-                },
-            )
-        }
+            is VectogramRoute.UserProfile -> {
+                UserProfileScreen(
+                    userId = route.userId,
+                    matrixRepository = container.matrixRepository,
+                    onNavigateBack = { backStack.pop() },
+                    onOpenDirectRoom = { dmRoomId ->
+                        backStack.pushReplacingAboveRoot(VectogramRoute.Chat(dmRoomId))
+                    },
+                )
+            }
 
-        composable(VectogramRoutes.NEW_CHAT) {
-            NewChatScreen(
-                viewModel = chatsViewModel,
-                onBack = { navController.popBackStack() },
-                onOpenRoom = { roomId ->
-                    navController.navigate(VectogramRoutes.chat(roomId)) {
-                        popUpTo(VectogramRoutes.CHATS)
-                    }
-                },
-                onOpenNewGroup = { navController.navigate(VectogramRoutes.NEW_GROUP) },
-            )
-        }
+            VectogramRoute.NewChat -> {
+                NewChatScreen(
+                    viewModel = chatsViewModel,
+                    onBack = { backStack.pop() },
+                    onOpenRoom = { roomId ->
+                        backStack.pushReplacingAboveRoot(VectogramRoute.Chat(roomId))
+                    },
+                    onOpenNewGroup = { backStack.push(VectogramRoute.NewGroup) },
+                )
+            }
 
-        composable(VectogramRoutes.NEW_GROUP) {
-            NewGroupScreen(
-                viewModel = chatsViewModel,
-                onBack = { navController.popBackStack() },
-                onGroupCreated = { roomId ->
-                    navController.navigate(VectogramRoutes.chat(roomId)) {
-                        popUpTo(VectogramRoutes.CHATS)
-                    }
-                },
-            )
-        }
+            VectogramRoute.NewGroup -> {
+                NewGroupScreen(
+                    viewModel = chatsViewModel,
+                    onBack = { backStack.pop() },
+                    onGroupCreated = { roomId ->
+                        backStack.pushReplacingAboveRoot(VectogramRoute.Chat(roomId))
+                    },
+                )
+            }
 
-        composable(VectogramRoutes.SETTINGS) {
-            SettingsScreen(
-                viewModel = chatsViewModel,
-                onBack = { navController.popBackStack() },
-                onLanguageSelected = onApplyLanguage,
-                onOpenSecurity = { navController.navigate(VectogramRoutes.SECURITY) },
-                onOpenStickers = { navController.navigate(VectogramRoutes.STICKERS) },
-            )
-        }
+            VectogramRoute.Settings -> {
+                SettingsScreen(
+                    viewModel = chatsViewModel,
+                    onBack = { backStack.pop() },
+                    onLanguageSelected = onApplyLanguage,
+                    onOpenSecurity = { backStack.push(VectogramRoute.Security) },
+                    onOpenStickers = { backStack.push(VectogramRoute.Stickers) },
+                )
+            }
 
-        composable(VectogramRoutes.SECURITY) {
-            SecurityCenterScreen(
-                viewModel = authViewModel,
-                onNavigateBack = { navController.popBackStack() },
-                onOpenKeyRecovery = { navController.navigate(VectogramRoutes.KEY_RECOVERY) },
-                showVerificationOverlay = false,
-            )
-        }
+            VectogramRoute.Security -> {
+                SecurityCenterScreen(
+                    viewModel = authViewModel,
+                    onNavigateBack = { backStack.pop() },
+                    onOpenKeyRecovery = { backStack.push(VectogramRoute.KeyRecovery) },
+                    showVerificationOverlay = false,
+                )
+            }
 
-        composable(VectogramRoutes.KEY_RECOVERY) {
-            KeyRecoveryScreen(
-                viewModel = authViewModel,
-                onNavigateBack = { navController.popBackStack() },
-            )
-        }
+            VectogramRoute.KeyRecovery -> {
+                KeyRecoveryScreen(
+                    viewModel = authViewModel,
+                    onNavigateBack = { backStack.pop() },
+                )
+            }
 
-        composable(VectogramRoutes.STICKERS) {
-            StickerPacksManageScreen(
-                viewModel = chatsViewModel,
-                onBack = { navController.popBackStack() },
-            )
+            VectogramRoute.Stickers -> {
+                StickerPacksManageScreen(
+                    viewModel = chatsViewModel,
+                    onBack = { backStack.pop() },
+                )
+            }
         }
     }
 }

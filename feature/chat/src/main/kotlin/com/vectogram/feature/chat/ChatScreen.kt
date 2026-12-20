@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vectogram.core.design.BridgeAwareUserNameText
+import com.vectogram.core.design.SwipeBackBlockerEffect
 import com.vectogram.core.design.VectogramIcons
 import com.vectogram.core.design.VectogramTheme
 import com.vectogram.core.design.TelegramAvatar
@@ -276,11 +277,8 @@ fun ChatScreen(
         !uiState.showStickerImportDialog &&
         uiState.stickerDiscovery is StickerDiscoveryUiState.Hidden
 
-    InteractiveSwipeBackContainer(
-        enabled = swipeBackEnabled,
-        onSwipeBack = onNavigateBack,
-        modifier = Modifier.fillMaxSize(),
-    ) {
+    SwipeBackBlockerEffect(blocked = !swipeBackEnabled)
+
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = colors.chatBackground,
@@ -592,6 +590,10 @@ fun ChatScreen(
                         copyToClipboard(text)
                     }
                 },
+                onCopySource = {
+                    dismissContextOverlay()
+                    copyToClipboard(formatMessageSourceJson(activeContext))
+                },
                 onToggleFavoriteSticker = stickerItem?.let { item ->
                     {
                         activeContextBounds = null
@@ -726,7 +728,6 @@ fun ChatScreen(
                 onDiscover = chatViewModel::discoverTelegramPackByInput,
             )
         }
-    }
     }
 }
 

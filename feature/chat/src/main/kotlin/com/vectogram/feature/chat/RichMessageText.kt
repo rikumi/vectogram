@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.ceil
 import com.vectogram.core.design.VectogramIcons
 import com.vectogram.core.design.VectogramTheme
+import com.vectogram.core.design.excludeFromSwipeBack
 import com.vectogram.core.design.R as DesignR
 
 /**
@@ -786,7 +787,11 @@ private fun RenderRichBlock(
                     }
                 }
                 Spacer(modifier = Modifier.height(3.dp))
-                Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                Box(
+                    modifier = Modifier
+                        .excludeFromSwipeBack()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
                     Text(
                         text = block.code,
                         color = textColor,
@@ -932,7 +937,11 @@ fun RichMessageText(
                             }
                         }
                         Spacer(modifier = Modifier.height(4.dp))
-                        Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        Box(
+                    modifier = Modifier
+                        .excludeFromSwipeBack()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
                             Text(
                                 text = block.code,
                                 color = textColor,

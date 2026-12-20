@@ -1,5 +1,8 @@
 package com.vectogram.feature.chat
 
+import com.vectogram.core.design.SwipeBackExclusionRegistry
+import com.vectogram.core.design.computeBehindParallaxOffsetPx
+import com.vectogram.core.design.shouldCompleteSwipeBack
 import com.vectogram.core.model.MessageKind
 import com.vectogram.core.model.TimelineMessage
 import kotlinx.coroutines.runBlocking
@@ -324,5 +327,26 @@ class InfiniteChatViewportTest {
 
         // Moderate drag (28%) + moderate rightward speed -> combined projection completes
         assertTrue(shouldCompleteSwipeBack(offsetX = 310f, velocityX = 1000f, containerWidthPx = width, densityDpToPx = density))
+    }
+
+    @Test
+    fun `swipe back exclusion registry ignores slider region and behind parallax aligns seamlessly`() {
+        val registry = SwipeBackExclusionRegistry()
+        val sliderToken = Any()
+        registry.register(sliderToken, androidx.compose.ui.geometry.Rect(40f, 600f, 1040f, 920f))
+
+        // Inside slider card -> excluded from swipe-back
+        assertTrue(registry.isPointExcluded(androidx.compose.ui.geometry.Offset(320f, 760f)))
+        // Above or below slider card -> allowed to trigger swipe-back
+        assertFalse(registry.isPointExcluded(androidx.compose.ui.geometry.Offset(320f, 400f)))
+        assertFalse(registry.isPointExcluded(androidx.compose.ui.geometry.Offset(320f, 1100f)))
+
+        registry.unregister(sliderToken)
+        assertFalse(registry.isPointExcluded(androidx.compose.ui.geometry.Offset(320f, 760f)))
+
+        // Underlying screen parallax: -25% at progress=0, smoothly reaches 0px at progress=1
+        assertEquals(-270f, computeBehindParallaxOffsetPx(0f, 1080f), 0.1f)
+        assertEquals(-135f, computeBehindParallaxOffsetPx(0.5f, 1080f), 0.1f)
+        assertEquals(0f, computeBehindParallaxOffsetPx(1f, 1080f), 0.01f)
     }
 }

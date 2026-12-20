@@ -50,6 +50,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vectogram.core.design.VectogramIcons
 import com.vectogram.core.design.VectogramSwitch
 import com.vectogram.core.design.VectogramTheme
+import com.vectogram.core.design.excludeFromSwipeBack
 import com.vectogram.core.design.R as DesignR
 import com.vectogram.core.design.TelegramAvatar
 import com.vectogram.core.design.colorsForTheme
@@ -283,10 +284,11 @@ fun SettingsScreen(
                         color = colors.divider,
                     )
 
-                    // Message Bubble Corner Radius Slider + Live Preview
+                    // Message Bubble Corner Radius Slider + Live Preview (excluded from swipe-back)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .excludeFromSwipeBack()
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                     ) {
                         Row(
@@ -429,7 +431,7 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
-            // 3. Privacy & Media (SAF picker + Auto-load images)
+            // 3. Privacy & Media (Auto-load images)
             item(key = "settings_privacy_section") {
                 Column(
                     modifier = Modifier
@@ -437,19 +439,6 @@ fun SettingsScreen(
                         .background(colors.surface),
                 ) {
                     SettingsSectionHeader(title = stringResource(DesignR.string.settings_privacy))
-
-                    SettingsSwitchRow(
-                        title = stringResource(DesignR.string.settings_saf_picker),
-                        subtitle = stringResource(DesignR.string.settings_saf_picker_desc),
-                        checked = prefs.preferSafPicker,
-                        onCheckedChange = viewModel::setPreferSafPicker,
-                    )
-
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 16.dp),
-                        thickness = 0.5.dp,
-                        color = colors.divider,
-                    )
 
                     SettingsSwitchRow(
                         title = stringResource(DesignR.string.settings_auto_download),
