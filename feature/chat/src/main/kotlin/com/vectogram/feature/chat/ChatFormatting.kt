@@ -362,3 +362,180 @@ internal fun unescapeHtmlEntities(text: String): String = text
     .replace("&apos;", "'")
     .replace("&nbsp;", " ")
     .replace("&amp;", "&")
+
+/**
+ * Formats a [TimelineMessage] into a readable Matrix-style JSON event source representation
+ * for the "Copy Source" context menu action.
+ */
+fun formatMessageSourceJson(message: TimelineMessage): String {
+    val eventType = when (message.kind) {
+        is MessageKind.Sticker -> "m.sticker"
+        is MessageKind.Redacted -> "m.room.redacted"
+        is MessageKind.UnableToDecrypt -> "m.room.encrypted"
+        else -> "m.room.message"
+    }
+
+    val contentEntries = mutableListOf<Pair<String, String>>()
+    when (val kind = message.kind) {
+        is MessageKind.Text -> {
+            contentEntries += "msgtype" to jsonQuote("m.text")
+            contentEntries += "body" to jsonQuote(kind.body)
+            if (!kind.formattedHtml.isNullOrBlank()) {
+                contentEntries += "format" to jsonQuote("org.matrix.custom.html")
+                contentEntries += "formatted_body" to jsonQuote(kind.formattedHtml!!)
+            }
+        }
+        is MessageKind.Image -> {
+            contentEntries += "msgtype" to jsonQuote("m.image")
+            contentEntries += "body" to jsonQuote(kind.body)
+            contentEntries += "url" to jsonQuote(kind.mxcUrl)
+            buildMediaInfoJson(kind.mimeType, kind.sizeBytes, kind.width, kind.height, null)?.let {
+                contentEntries += "info" to it
+            }
+        }
+        is MessageKind.Video -> {
+            contentEntries += "msgtype" to jsonQuote("m.video")
+            contentEntries += "body" to jsonQuote(kind.body)
+            contentEntries += "url" to jsonQuote(kind.mxcUrl)
+            buildMediaInfoJson(kind.mimeType, kind.sizeBytes, kind.width, kind.height, kind.durationMs)?.let {
+                contentEntries += "info" to it
+            }
+        }
+        is MessageKind.Audio -> {
+            contentEntries += "msgtype" to jsonQuote("m.audio")
+            contentEntries += "body" to jsonQuote(kind.body)
+            contentEntries += "url" to jsonQuote(kind.mxcUrl)
+            buildMediaInfoJson(kind.mimeType, kind.sizeBytes, null, null, kind.durationMs)?.let {
+                contentEntries += "info" to it
+            }
+        }
+        is MessageKind.File -> {
+            contentEntries += "msgtype" to jsonQuote("m.file")
+            contentEntries += "body" to jsonQuote(kind.fileName)
+            contentEntries += "url" to jsonQuote(kind.mxcUrl)
+            buildMediaInfoJson(kind.mimeType, kind.sizeBytes, null, null, null)?.let {
+                contentEntries += "info" to it
+            }
+        }
+        is MessageKind.Sticker -> {
+            contentEntries += "body" to jsonQuote(kind.body)
+            contentEntries += "url" to jsonQuote(kind.mxcUrl)
+            buildMediaInfoJson(kind.mimeType, null, kind.width, kind.height, null)?.let {
+                contentEntries += "info" to it
+            }
+            kind.packInfo?.let { pack ->
+                val packFields = buildList {
+                    add("short_name" to jsonQuote(pack.shortName))
+                    pack.title?.let { add("title" to jsonQuote(it)) }
+                    pack.packUrl?.let { add("pack_url" to jsonQuote(it)) }
+                }
+                contentEntries += "pack" to formatJsonObject(packFields, indentLevel = 2)
+            }
+        }
+        is MessageKind.Notice -> {
+            contentEntries += "msgtype" to jsonQuote("m.notice")
+            contentEntries += "body" to jsonQuote(kind.body)
+        }
+        is MessageKind.UnableToDecrypt -> {
+            kind.sessionId?.let { contentEntries += "session_id" to jsonQuote(it) }
+        }
+        is MessageKind.Redacted -> Unit
+    }
+
+    message.replyTo?.let { reply ->
+        val inReplyTo = formatJsonObject(
+            listOf("event_id" to jsonQuote(reply.eventId)),
+            indentLevel = 3,
+        )
+        contentEntries += "m.relates_to" to formatJsonObject(
+            listOf("m.in_reply_to" to inReplyTo),
+            indentLevel = 2,
+        )
+    }
+
+    val topEntries = mutableListOf(
+        "event_id" to jsonQuote(message.eventId),
+        "room_id" to jsonQuote(message.roomId),
+        "type" to jsonQuote(eventType),
+        "sender" to jsonQuote(message.senderId),
+        "sender_name" to jsonQuote(message.senderName),
+        "origin_server_ts" to message.timestamp.toString(),
+        "status" to jsonQuote(message.status.name),
+        "is_edited" to message.isEdited.toString(),
+        "content" to formatJsonObject(contentEntries, indentLevel = 1),
+    )
+
+    if (message.reactions.isNotEmpty()) {
+        val reactionsJson = message.reactions.joinToString(
+            separator = ",\n",
+            prefix = "[\n",
+            postfix = "\n  ]",
+        ) { r ->
+            "    { \"key\": ${jsonQuote(r.key)}, \"count\": ${r.count}, \"is_sent_by_me\": ${r.isSentByMe} }"
+        }
+        topEntries += "reactions" to reactionsJson
+    }
+
+    return formatJsonObject(topEntries, indentLevel = 0)
+}
+
+private fun buildMediaInfoJson(
+    mimeType: String?,
+    sizeBytes: Long?,
+    width: Int?,
+    height: Int?,
+    durationMs: Long?,
+): String? {
+    val fields = buildList {
+        mimeType?.takeIf { it.isNotBlank() }?.let { add("mimetype" to jsonQuote(it)) }
+        sizeBytes?.let { add("size" to it.toString()) }
+        width?.let { add("w" to it.toString()) }
+        height?.let { add("h" to it.toString()) }
+        durationMs?.let { add("duration" to it.toString()) }
+    }
+    if (fields.isEmpty()) return null
+    return formatJsonObject(fields, indentLevel = 2)
+}
+
+private fun formatJsonObject(
+    entries: List<Pair<String, String>>,
+    indentLevel: Int,
+): String {
+    if (entries.isEmpty()) return "{}"
+    val indent = "  ".repeat(indentLevel)
+    val childIndent = "  ".repeat(indentLevel + 1)
+    return buildString {
+        append("{\n")
+        entries.forEachIndexed { idx, (key, rawValue) ->
+            append(childIndent)
+            append(jsonQuote(key))
+            append(": ")
+            append(rawValue)
+            if (idx < entries.lastIndex) append(',')
+            append('\n')
+        }
+        append(indent)
+        append('}')
+    }
+}
+
+private fun jsonQuote(value: String): String = buildString(value.length + 2) {
+    append('"')
+    for (ch in value) {
+        when (ch) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\b' -> append("\\b")
+            '\u000C' -> append("\\f")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (ch.code < 0x20) {
+                append(String.format(Locale.US, "\\u%04x", ch.code))
+            } else {
+                append(ch)
+            }
+        }
+    }
+    append('"')
+}

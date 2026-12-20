@@ -113,9 +113,7 @@
     <string name="lang_zh_cn">简体中文</string>
     <string name="lang_zh_tw">繁體中文</string>
     <string name="lang_en">English</string>
-    <string name="settings_privacy">隱私與媒體</string>
-    <string name="settings_saf_picker">優先使用隱私安全的系統 SAF 選擇器</string>
-    <string name="settings_saf_picker_desc">無需相簿與儲存空間權限即可安全選取圖片、影片與檔案</string>
+    <string name="settings_privacy">媒體</string>
     <string name="settings_auto_download">自動載入對話圖片</string>
     <string name="settings_telegram_stickers">Telegram 貼圖包探索</string>
     <string name="settings_telegram_bot_token">選填 Telegram Bot Token</string>
@@ -144,22 +142,22 @@
     <!-- 訊息操作 -->
     <string name="action_reply">回覆</string>
     <string name="action_copy">複製</string>
+    <string name="action_copy_source">複製原始碼</string>
     <string name="action_edit">編輯</string>
     <string name="action_delete">刪除</string>
     <string name="action_save_sticker">收藏貼圖</string>
     <string name="action_remove_fav_sticker">取消收藏貼圖</string>
     <string name="action_view_sticker_pack">檢視所屬貼圖包</string>
     <string name="action_download">下載</string>
-    <string name="action_save_as">透過系統 SAF 另存新檔…</string>
+    <string name="action_save_as">另存新檔…</string>
     <string name="action_open">開啟</string>
 
-    <!-- 附件與 SAF -->
+    <!-- 附件 -->
     <string name="attach_title">傳送附件</string>
-    <string name="attach_pick_media_saf">圖片/影片（系統 SAF）</string>
+    <string name="attach_pick_media_saf">圖片/影片</string>
     <string name="attach_take_photo">拍攝相片</string>
     <string name="attach_record_video">錄製影片</string>
-    <string name="attach_pick_file">檔案（系統 SAF）</string>
-    <string name="attach_privacy_note">採用 Android 系統 SAF 選擇器與系統相機，不要求相簿與儲存權限。</string>
+    <string name="attach_pick_file">檔案</string>
     <string name="attach_photo_label">圖片</string>
     <string name="attach_video_label">影片</string>
     <string name="attach_video_silent_badge">無聲</string>

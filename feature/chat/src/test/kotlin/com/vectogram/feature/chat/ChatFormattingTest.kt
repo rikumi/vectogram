@@ -178,4 +178,28 @@ class ChatFormattingTest {
         assertTrue(paragraph.spans.any { it.linkUrl == "https://vectogram.app" })
         assertNotNull(paragraph.spans.firstOrNull { it.text == "hidden" }?.spoilerId)
     }
+
+    @Test
+    fun `formatMessageSourceJson outputs structured Matrix event source with escaped content`() {
+        val msg = TimelineMessage(
+            eventId = "\$evt123",
+            roomId = "!room:matrix.org",
+            senderId = "@alice:matrix.org",
+            senderName = "Alice",
+            isMine = false,
+            timestamp = 1_700_000_000_000L,
+            kind = MessageKind.Text(
+                body = "Line 1\n\"quoted\"",
+                formattedHtml = "<p>Line 1</p>",
+            ),
+            isEdited = true,
+        )
+        val source = formatMessageSourceJson(msg)
+        assertTrue(source.contains("\"event_id\": \"\$evt123\""))
+        assertTrue(source.contains("\"type\": \"m.room.message\""))
+        assertTrue(source.contains("\"msgtype\": \"m.text\""))
+        assertTrue(source.contains("\"body\": \"Line 1\\n\\\"quoted\\\"\""))
+        assertTrue(source.contains("\"formatted_body\": \"<p>Line 1</p>\""))
+        assertTrue(source.contains("\"is_edited\": true"))
+    }
 }

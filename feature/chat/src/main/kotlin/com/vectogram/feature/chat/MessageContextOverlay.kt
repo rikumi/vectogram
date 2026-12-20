@@ -225,6 +225,7 @@ fun MessageContextOverlay(
     onSelectReaction: (String) -> Unit,
     onReply: () -> Unit,
     onCopy: (() -> Unit)?,
+    onCopySource: (() -> Unit)? = null,
     onToggleFavoriteSticker: (() -> Unit)?,
     onViewStickerPack: (() -> Unit)?,
     onSaveAttachmentViaSaf: (() -> Unit)?,
@@ -365,6 +366,15 @@ fun MessageContextOverlay(
                                 label = stringResource(DesignR.string.action_copy),
                                 tint = colors.textPrimary,
                                 onClick = onCopy,
+                            )
+                        }
+
+                        if (onCopySource != null) {
+                            ContextActionRow(
+                                icon = VectogramIcons.Info,
+                                label = stringResource(DesignR.string.action_copy_source),
+                                tint = colors.textPrimary,
+                                onClick = onCopySource,
                             )
                         }
 
