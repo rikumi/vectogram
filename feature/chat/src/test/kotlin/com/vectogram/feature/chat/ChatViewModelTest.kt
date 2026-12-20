@@ -154,6 +154,53 @@ class ChatViewModelTest {
     }
 
     @Test
+    fun `optimistic ui immediately reflects outgoing message, reaction, edit, and redaction before network completes`() = runTest(testDispatcher) {
+        val original = TimelineMessage(
+            eventId = "$10",
+            roomId = "!chat:matrix.org",
+            senderId = "@me:matrix.org",
+            senderName = "Me",
+            isMine = true,
+            timestamp = 1_700_000_000_000L,
+            kind = MessageKind.Text("initial body"),
+            canEdit = true,
+            canRedact = true,
+        )
+        fakeMatrix.timelineFlow.value = listOf(original)
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        // 1. Optimistic reaction toggle before advancing coroutines
+        vm.toggleReaction("$10", "👍")
+        val afterReact = vm.uiState.value.messages.first { it.eventId == "$10" }
+        assertTrue(afterReact.reactions.any { it.key == "👍" && it.isSentByMe && it.count == 1 })
+
+        // 2. Optimistic text send appears immediately before network coroutine runs
+        vm.onComposerTextChanged("instant hello")
+        vm.sendCurrentText()
+        assertTrue(
+            vm.uiState.value.messages.any {
+                (it.kind as? MessageKind.Text)?.body == "instant hello" && it.isMine
+            },
+        )
+
+        // 3. Optimistic edit updates text immediately
+        vm.startEdit(original)
+        vm.onComposerTextChanged("edited instantly")
+        vm.sendCurrentText()
+        val afterEdit = vm.uiState.value.messages.first { it.eventId == "$10" }
+        assertEquals("edited instantly", (afterEdit.kind as MessageKind.Text).body)
+        assertTrue(afterEdit.isEdited)
+
+        // 4. Optimistic delete marks message redacted immediately
+        vm.deleteMessage(original)
+        val afterDelete = vm.uiState.value.messages.first { it.eventId == "$10" }
+        assertTrue(afterDelete.kind is MessageKind.Redacted)
+
+        advanceUntilIdle()
+    }
+
+    @Test
     fun `sendSticker uploads mxc first then sends with packRef and records usage`() = runTest(testDispatcher) {
         val vm = createViewModel()
         advanceUntilIdle()

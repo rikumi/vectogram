@@ -91,21 +91,22 @@ fun RoomProfileScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val copiedLabel = stringResource(DesignR.string.chat_copied)
 
-    var details by remember { mutableStateOf<RoomDetails?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var details by remember(roomId) { mutableStateOf(matrixRepository.getCachedRoomDetails(roomId)) }
+    var errorMessage by remember(roomId) { mutableStateOf<String?>(null) }
     var memberQuery by remember { mutableStateOf("") }
     var showLeaveDialog by remember { mutableStateOf(false) }
     var previewAvatarUrl by remember { mutableStateOf<String?>(null) }
 
     fun loadDetails() {
         scope.launch {
-            isLoading = true
             errorMessage = null
             matrixRepository.getRoomDetails(roomId)
-                .onSuccess { details = it }
-                .onFailure { errorMessage = it.message }
-            isLoading = false
+                .onSuccess { fetched -> details = fetched }
+                .onFailure { err ->
+                    if (details == null) {
+                        errorMessage = err.message
+                    }
+                }
         }
     }
 
@@ -174,16 +175,7 @@ fun RoomProfileScreen(
             }
         },
     ) { innerPadding ->
-        if (isLoading && currentDetails == null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center,
-            ) {
-                CircularProgressIndicator(color = colors.primaryAccent)
-            }
-        } else if (currentDetails == null) {
+        if (currentDetails == null) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -191,18 +183,20 @@ fun RoomProfileScreen(
                     .padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = errorMessage ?: roomId,
-                        color = colors.textSecondary,
-                        fontSize = 14.sp,
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    TextButton(onClick = { loadDetails() }) {
+                if (errorMessage != null) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = stringResource(DesignR.string.common_retry),
-                            color = colors.primaryAccent,
+                            text = errorMessage ?: roomId,
+                            color = colors.textSecondary,
+                            fontSize = 14.sp,
                         )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        TextButton(onClick = { loadDetails() }) {
+                            Text(
+                                text = stringResource(DesignR.string.common_retry),
+                                color = colors.primaryAccent,
+                            )
+                        }
                     }
                 }
             }
@@ -335,18 +329,21 @@ fun RoomProfileScreen(
                             modifier = Modifier.padding(start = 16.dp),
                         )
 
-                        // Notification switch
+                        // Notification switch (optimistic immediate flip + rollback on error)
+                        val toggleMuteOptimistic: () -> Unit = {
+                            val previous = currentDetails
+                            val nextMuted = !summary.isMuted
+                            details = currentDetails.copy(summary = summary.copy(isMuted = nextMuted))
+                            scope.launch {
+                                matrixRepository.toggleRoomMuted(roomId).onFailure {
+                                    details = previous
+                                }
+                            }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    scope.launch {
-                                        matrixRepository.toggleRoomMuted(roomId)
-                                        details = currentDetails.copy(
-                                            summary = summary.copy(isMuted = !summary.isMuted),
-                                        )
-                                    }
-                                }
+                                .clickable(onClick = toggleMuteOptimistic)
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -358,14 +355,7 @@ fun RoomProfileScreen(
                             )
                             VectogramSwitch(
                                 checked = !summary.isMuted,
-                                onCheckedChange = {
-                                    scope.launch {
-                                        matrixRepository.toggleRoomMuted(roomId)
-                                        details = currentDetails.copy(
-                                            summary = summary.copy(isMuted = !summary.isMuted),
-                                        )
-                                    }
-                                },
+                                onCheckedChange = { toggleMuteOptimistic() },
                             )
                         }
                         HorizontalDivider(
@@ -374,18 +364,21 @@ fun RoomProfileScreen(
                             modifier = Modifier.padding(start = 16.dp),
                         )
 
-                        // Pin switch
+                        // Pin switch (optimistic immediate flip + rollback on error)
+                        val togglePinOptimistic: () -> Unit = {
+                            val previous = currentDetails
+                            val nextPinned = !summary.isPinned
+                            details = currentDetails.copy(summary = summary.copy(isPinned = nextPinned))
+                            scope.launch {
+                                matrixRepository.toggleRoomPinned(roomId).onFailure {
+                                    details = previous
+                                }
+                            }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    scope.launch {
-                                        matrixRepository.toggleRoomPinned(roomId)
-                                        details = currentDetails.copy(
-                                            summary = summary.copy(isPinned = !summary.isPinned),
-                                        )
-                                    }
-                                }
+                                .clickable(onClick = togglePinOptimistic)
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -397,14 +390,7 @@ fun RoomProfileScreen(
                             )
                             VectogramSwitch(
                                 checked = summary.isPinned,
-                                onCheckedChange = {
-                                    scope.launch {
-                                        matrixRepository.toggleRoomPinned(roomId)
-                                        details = currentDetails.copy(
-                                            summary = summary.copy(isPinned = !summary.isPinned),
-                                        )
-                                    }
-                                },
+                                onCheckedChange = { togglePinOptimistic() },
                             )
                         }
                     }
@@ -606,23 +592,34 @@ fun UserProfileScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val copiedLabel = stringResource(DesignR.string.chat_copied)
 
-    var profile by remember {
+    // Cache-first optimistic initialization: immediately show cached display name & avatar with zero spinner
+    var profile by remember(userId) {
         mutableStateOf(
-            MatrixUserProfile(
+            matrixRepository.getCachedUserProfile(userId) ?: MatrixUserProfile(
                 userId = userId,
                 displayName = userId.removePrefix("@").substringBefore(':'),
             ),
         )
     }
-    var isLoading by remember { mutableStateOf(true) }
     var isOpeningChat by remember { mutableStateOf(false) }
     var previewAvatarUrl by remember { mutableStateOf<String?>(null) }
 
+    // Silently refresh remote profile in background without showing any loading spinner
     LaunchedEffect(userId) {
-        isLoading = true
         matrixRepository.getUserProfile(userId)
-            .onSuccess { profile = it }
-        isLoading = false
+            .onSuccess { remote ->
+                val fallbackLocalpart = userId.removePrefix("@").substringBefore(':')
+                val mergedName = when {
+                    remote.displayName.isNotBlank() && remote.displayName != fallbackLocalpart -> remote.displayName
+                    profile.displayName.isNotBlank() -> profile.displayName
+                    else -> remote.displayName
+                }
+                profile = remote.copy(
+                    displayName = mergedName,
+                    avatarMxcUrl = remote.avatarMxcUrl ?: profile.avatarMxcUrl,
+                    resolvedAvatarUrl = remote.resolvedAvatarUrl ?: profile.resolvedAvatarUrl,
+                )
+            }
     }
 
     fun copyText(text: String) {
@@ -712,15 +709,6 @@ fun UserProfileScreen(
                         color = colors.textSecondary,
                         fontSize = 14.sp,
                     )
-
-                    if (isLoading) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        CircularProgressIndicator(
-                            color = colors.primaryAccent,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
 
                     Spacer(modifier = Modifier.height(18.dp))
 

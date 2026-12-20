@@ -192,6 +192,8 @@ class RealMatrixClientRepository(
     private val roomTimelines = ConcurrentHashMap<String, RoomTimelineHolder>()
     private val subscribedRoomIds = ConcurrentHashMap.newKeySet<String>()
     private val mediaSourcesByMxc = ConcurrentHashMap<String, MediaSource>()
+    private val userProfileCache = ConcurrentHashMap<String, MatrixUserProfile>()
+    private val roomDetailsCache = ConcurrentHashMap<String, RoomDetails>()
     private var refreshRoomsJob: Job? = null
     private var syncRestartJob: Job? = null
     private var syncRestartAttempts: Int = 0
@@ -551,7 +553,7 @@ class RealMatrixClientRepository(
                         ?: profile.userId.removePrefix("@").substringBefore(':'),
                     avatarMxcUrl = profile.avatarUrl,
                     resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, profile.avatarUrl, 96, 96),
-                )
+                ).also { cacheUserProfile(it) }
             }
             // If user entered a full Matrix ID not returned by directory search, fetch profile directly
             if (profiles.none { it.userId.equals(trimmed, ignoreCase = true) } &&
@@ -696,47 +698,186 @@ class RealMatrixClientRepository(
     }
 
     override suspend fun toggleRoomPinned(roomId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val room = requireRoom(roomId)
-            val info = room.roomInfo()
-            room.setIsFavourite(!info.isFavourite, null)
-            refreshRoomSummaries()
+        val previousRooms = _rooms.value
+        val previousSummary = previousRooms.firstOrNull { it.roomId == roomId }
+        val targetPinned = !(previousSummary?.isPinned ?: false)
+
+        // Optimistic immediate UI update & re-sort
+        if (previousSummary != null) {
+            updateRoomSummaryOptimistically(roomId) { it.copy(isPinned = targetPinned) }
         }
+
+        val result = runCatching {
+            val room = requireRoom(roomId)
+            room.setIsFavourite(targetPinned, null)
+            scheduleRoomRefresh()
+        }
+        if (result.isFailure && previousSummary != null) {
+            // Rollback on failure
+            _rooms.value = previousRooms
+            roomDetailsCache[roomId]?.let { cached ->
+                roomDetailsCache[roomId] = cached.copy(summary = previousSummary)
+            }
+        }
+        result
     }
 
     override suspend fun toggleRoomMuted(roomId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        val previousRooms = _rooms.value
+        val previousSummary = previousRooms.firstOrNull { it.roomId == roomId }
+        val targetMuted = !(previousSummary?.isMuted ?: false)
+
+        // Optimistic immediate UI update
+        if (previousSummary != null) {
+            updateRoomSummaryOptimistically(roomId) { it.copy(isMuted = targetMuted) }
+        }
+
+        val result = runCatching {
             val client = requireClient()
             val room = requireRoom(roomId)
             val info = room.roomInfo()
             val notifSettings = client.getNotificationSettings()
             val isEncrypted = room.isEncrypted()
             val isOneToOne = info.joinedMembersCount.toInt() <= 2 && (info.isDirect || info.isDm)
-            val currentSettings = runCatching {
-                notifSettings.getRoomNotificationSettings(roomId, isEncrypted, isOneToOne)
-            }.getOrNull()
 
-            val currentlyMuted = currentSettings?.mode == RoomNotificationMode.MUTE ||
-                info.cachedUserDefinedNotificationMode == RoomNotificationMode.MUTE
-
-            if (currentlyMuted) {
+            if (!targetMuted) {
                 notifSettings.unmuteRoom(roomId, isEncrypted, isOneToOne)
             } else {
                 notifSettings.setRoomNotificationMode(roomId, RoomNotificationMode.MUTE)
             }
-            refreshRoomSummaries()
+            scheduleRoomRefresh()
         }
+        if (result.isFailure && previousSummary != null) {
+            _rooms.value = previousRooms
+            roomDetailsCache[roomId]?.let { cached ->
+                roomDetailsCache[roomId] = cached.copy(summary = previousSummary)
+            }
+        }
+        result
     }
 
     override suspend fun leaveRoom(roomId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        val previousRooms = _rooms.value
+        val previousDetails = roomDetailsCache.remove(roomId)
+        // Optimistic removal from room list immediately
+        _rooms.value = previousRooms.filterNot { it.roomId == roomId }
+
+        val result = runCatching {
             val room = requireRoom(roomId)
             room.leave()
             closeRoomTimeline(roomId)
             if (savedMessagesRoomId == roomId) {
                 savedMessagesRoomId = null
             }
-            refreshRoomSummaries()
+            scheduleRoomRefresh()
+        }
+        if (result.isFailure) {
+            _rooms.value = previousRooms
+            if (previousDetails != null) {
+                roomDetailsCache[roomId] = previousDetails
+            }
+        }
+        result
+    }
+
+    override fun getCachedRoomDetails(roomId: String): RoomDetails? {
+        val liveSummary = _rooms.value.firstOrNull { it.roomId == roomId }
+        val cached = roomDetailsCache[roomId]
+        if (cached != null) {
+            return if (liveSummary != null) {
+                cached.copy(
+                    summary = cached.summary.copy(
+                        name = liveSummary.name,
+                        avatarMxcUrl = liveSummary.avatarMxcUrl ?: cached.summary.avatarMxcUrl,
+                        resolvedAvatarUrl = liveSummary.resolvedAvatarUrl ?: cached.summary.resolvedAvatarUrl,
+                        isPinned = liveSummary.isPinned,
+                        isMuted = liveSummary.isMuted,
+                        unreadCount = liveSummary.unreadCount,
+                    ),
+                )
+            } else {
+                cached
+            }
+        }
+        val summary = liveSummary ?: return null
+        val hs = currentHomeserverUrl
+        val timelineMembers = roomTimelines[roomId]?.snapshotMemberProfiles(hs).orEmpty()
+        return RoomDetails(
+            summary = summary,
+            canonicalAlias = null,
+            members = timelineMembers,
+        )
+    }
+
+    override fun getCachedUserProfile(userId: String): MatrixUserProfile? {
+        if (userId.isBlank()) return null
+        userProfileCache[userId]?.let { return it }
+
+        // Check direct message room summary cache
+        val dmRoom = _rooms.value.firstOrNull { it.isDirect && it.directUserId == userId }
+        if (dmRoom != null && dmRoom.name.isNotBlank()) {
+            val fromDm = MatrixUserProfile(
+                userId = userId,
+                displayName = dmRoom.name,
+                avatarMxcUrl = dmRoom.avatarMxcUrl,
+                resolvedAvatarUrl = dmRoom.resolvedAvatarUrl,
+            )
+            cacheUserProfile(fromDm)
+            return fromDm
+        }
+
+        // Check cached members across open timelines
+        val hs = currentHomeserverUrl
+        for (holder in roomTimelines.values) {
+            holder.findCachedUserProfile(userId, hs)?.let { found ->
+                cacheUserProfile(found)
+                return found
+            }
+        }
+        return null
+    }
+
+    private fun cacheUserProfile(profile: MatrixUserProfile) {
+        if (profile.userId.isBlank()) return
+        val fallbackLocalpart = profile.userId.removePrefix("@").substringBefore(':')
+        userProfileCache.compute(profile.userId) { _, existing ->
+            if (existing == null) {
+                profile
+            } else {
+                val bestName = when {
+                    profile.displayName.isNotBlank() && profile.displayName != fallbackLocalpart -> profile.displayName
+                    existing.displayName.isNotBlank() -> existing.displayName
+                    else -> profile.displayName
+                }
+                val bestMxc = profile.avatarMxcUrl?.takeIf { it.isNotBlank() } ?: existing.avatarMxcUrl
+                val bestResolved = profile.resolvedAvatarUrl?.takeIf { it.isNotBlank() } ?: existing.resolvedAvatarUrl
+                MatrixUserProfile(
+                    userId = profile.userId,
+                    displayName = bestName,
+                    avatarMxcUrl = bestMxc,
+                    resolvedAvatarUrl = bestResolved,
+                )
+            }
+        }
+    }
+
+    private fun updateRoomSummaryOptimistically(
+        roomId: String,
+        transform: (RoomSummary) -> RoomSummary,
+    ) {
+        val updated = _rooms.value.map { summary ->
+            if (summary.roomId == roomId) transform(summary) else summary
+        }.sortedWith(
+            compareByDescending<RoomSummary> { it.isPinned }
+                .thenByDescending { it.lastMessageTimestamp }
+                .thenBy { it.name.lowercase() },
+        )
+        _rooms.value = updated
+        val newSummary = updated.firstOrNull { it.roomId == roomId }
+        if (newSummary != null) {
+            roomDetailsCache[roomId]?.let { cached ->
+                roomDetailsCache[roomId] = cached.copy(summary = newSummary)
+            }
         }
     }
 
@@ -781,12 +922,23 @@ class RealMatrixClientRepository(
                         RoomMemberRole.MODERATOR -> 50L
                         RoomMemberRole.USER -> 0L
                     }
+                    val displayName = member.displayName?.takeIf { it.isNotBlank() }
+                        ?: member.userId.removePrefix("@").substringBefore(':')
+                    val resolvedAvatar = MatrixFormatUtils.resolveMxcUrl(hs, member.avatarUrl, 128, 128)
+                    cacheUserProfile(
+                        MatrixUserProfile(
+                            userId = member.userId,
+                            displayName = displayName,
+                            avatarMxcUrl = member.avatarUrl,
+                            resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, member.avatarUrl, 256, 256)
+                                ?: resolvedAvatar,
+                        ),
+                    )
                     RoomMemberProfile(
                         userId = member.userId,
-                        displayName = member.displayName?.takeIf { it.isNotBlank() }
-                            ?: member.userId.removePrefix("@").substringBefore(':'),
+                        displayName = displayName,
                         avatarMxcUrl = member.avatarUrl,
-                        resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, member.avatarUrl, 128, 128),
+                        resolvedAvatarUrl = resolvedAvatar,
                         powerLevel = powerLevelNumeric,
                         isOwner = isOwner,
                         isAdmin = isAdmin,
@@ -807,24 +959,33 @@ class RealMatrixClientRepository(
                 summary = enrichedSummary,
                 canonicalAlias = roomInfo.canonicalAlias,
                 members = mappedMembers,
-            )
+            ).also {
+                roomDetailsCache[roomId] = it
+            }
         }
     }
 
     override suspend fun getUserProfile(userId: String): Result<MatrixUserProfile> = withContext(Dispatchers.IO) {
         runCatching {
+            val cached = getCachedUserProfile(userId)
             val client = requireClient()
             val hs = currentHomeserverUrl ?: runCatching { client.homeserver() }.getOrNull()
             val remote = runCatching { client.getProfile(userId) }.getOrNull()
+            val fallbackLocalpart = userId.removePrefix("@").substringBefore(':')
             val displayName = remote?.displayName?.takeIf { it.isNotBlank() }
-                ?: userId.removePrefix("@").substringBefore(':')
-            val avatarMxc = remote?.avatarUrl
+                ?: cached?.displayName?.takeIf { it.isNotBlank() }
+                ?: fallbackLocalpart
+            val avatarMxc = remote?.avatarUrl?.takeIf { it.isNotBlank() } ?: cached?.avatarMxcUrl
+            val resolved = MatrixFormatUtils.resolveMxcUrl(hs, avatarMxc, 256, 256)
+                ?: cached?.resolvedAvatarUrl
             MatrixUserProfile(
                 userId = userId,
                 displayName = displayName,
                 avatarMxcUrl = avatarMxc,
-                resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs, avatarMxc, 256, 256),
-            )
+                resolvedAvatarUrl = resolved,
+            ).also {
+                cacheUserProfile(it)
+            }
         }
     }
 
@@ -947,6 +1108,11 @@ class RealMatrixClientRepository(
     }
 
     override suspend fun markRoomAsRead(roomId: String, eventId: String?) = withContext(Dispatchers.IO) {
+        // Optimistically clear unread badge immediately when marking latest message read
+        val latestTimelineId = roomTimelines[roomId]?.messages?.value?.maxByOrNull { it.timestamp }?.eventId
+        if (eventId.isNullOrBlank() || eventId == latestTimelineId) {
+            updateRoomSummaryOptimistically(roomId) { it.copy(unreadCount = 0, highlightCount = 0) }
+        }
         runCatching {
             val room = requireRoom(roomId)
             val holder = roomTimelines[roomId]
@@ -1456,6 +1622,8 @@ class RealMatrixClientRepository(
 
         roomTimelines.keys.toList().forEach { closeRoomTimeline(it) }
         subscribedRoomIds.clear()
+        userProfileCache.clear()
+        roomDetailsCache.clear()
         roomListMutex.withLock { liveRoomEntries.clear() }
 
         runCatching { syncService?.stop() }
@@ -1737,16 +1905,25 @@ class RealMatrixClientRepository(
                 savedMessagesRoomId = roomId
             }
 
-            summaries.add(
-                TimelineMapper.mapRoomSummary(
-                    roomInfo = info,
-                    latestEvent = latestEvent,
-                    draftText = draft,
-                    ownUserId = ownId,
-                    homeserverUrl = hs,
-                    isSavedMessages = isSaved,
-                ),
+            val summary = TimelineMapper.mapRoomSummary(
+                roomInfo = info,
+                latestEvent = latestEvent,
+                draftText = draft,
+                ownUserId = ownId,
+                homeserverUrl = hs,
+                isSavedMessages = isSaved,
             )
+            if (summary.isDirect && !summary.directUserId.isNullOrBlank() && summary.name.isNotBlank()) {
+                cacheUserProfile(
+                    MatrixUserProfile(
+                        userId = summary.directUserId!!,
+                        displayName = summary.name,
+                        avatarMxcUrl = summary.avatarMxcUrl,
+                        resolvedAvatarUrl = summary.resolvedAvatarUrl,
+                    ),
+                )
+            }
+            summaries.add(summary)
         }
 
         // Pinned first, then latest message timestamp descending, then name ascending
@@ -1941,6 +2118,7 @@ class RealMatrixClientRepository(
                 ownUserId = ownId,
                 homeserverUrl = hs,
                 onMediaSourceDiscovered = { mxc, source -> mediaSourcesByMxc[mxc] = source },
+                onUserProfileDiscovered = ::cacheUserProfile,
                 onReplyDetailsMissing = { eventId ->
                     scope.launch {
                         runCatching { timeline.fetchDetailsForEvent(eventId) }
@@ -2163,6 +2341,7 @@ class RealMatrixClientRepository(
         private val ownUserId: String,
         private val homeserverUrl: String?,
         private val onMediaSourceDiscovered: (String, MediaSource) -> Unit,
+        private val onUserProfileDiscovered: (MatrixUserProfile) -> Unit,
         private val onReplyDetailsMissing: (String) -> Unit,
     ) {
         private val lock = Any()
@@ -2171,6 +2350,56 @@ class RealMatrixClientRepository(
         private val requestedReplyDetails = ConcurrentHashMap.newKeySet<String>()
         val messages = MutableStateFlow<List<TimelineMessage>>(emptyList())
         var listenerHandle: TaskHandle? = null
+
+        fun snapshotMemberProfiles(hs: String?): List<RoomMemberProfile> = synchronized(lock) {
+            memberProfiles.entries.map { (uid, pair) ->
+                val name = pair.first?.takeIf { it.isNotBlank() } ?: uid.removePrefix("@").substringBefore(':')
+                val avatarMxc = pair.second
+                RoomMemberProfile(
+                    userId = uid,
+                    displayName = name,
+                    avatarMxcUrl = avatarMxc,
+                    resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs ?: homeserverUrl, avatarMxc, 128, 128),
+                )
+            }.sortedBy { it.displayName.lowercase() }
+        }
+
+        fun findCachedUserProfile(userId: String, hs: String?): MatrixUserProfile? {
+            synchronized(lock) {
+                memberProfiles[userId]?.let { (name, avatarMxc) ->
+                    val display = name?.takeIf { it.isNotBlank() } ?: userId.removePrefix("@").substringBefore(':')
+                    return MatrixUserProfile(
+                        userId = userId,
+                        displayName = display,
+                        avatarMxcUrl = avatarMxc,
+                        resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(hs ?: homeserverUrl, avatarMxc, 256, 256),
+                    )
+                }
+            }
+            val msg = messages.value.lastOrNull { it.senderId == userId } ?: return null
+            return MatrixUserProfile(
+                userId = userId,
+                displayName = msg.senderName,
+                avatarMxcUrl = null,
+                resolvedAvatarUrl = msg.senderAvatarUrl,
+            )
+        }
+
+        private fun cacheProfilesFromMessages(mapped: List<TimelineMessage>) {
+            val seen = HashSet<String>()
+            for (i in mapped.lastIndex downTo 0) {
+                val msg = mapped[i]
+                if (!seen.add(msg.senderId)) continue
+                onUserProfileDiscovered(
+                    MatrixUserProfile(
+                        userId = msg.senderId,
+                        displayName = msg.senderName,
+                        avatarMxcUrl = null,
+                        resolvedAvatarUrl = msg.senderAvatarUrl,
+                    ),
+                )
+            }
+        }
 
         private fun requestReplyDetailsOnce(eventId: String) {
             if (requestedReplyDetails.add(eventId)) {
@@ -2188,6 +2417,14 @@ class RealMatrixClientRepository(
                         memberProfiles[member.userId] = profile
                         changed = true
                     }
+                    onUserProfileDiscovered(
+                        MatrixUserProfile(
+                            userId = member.userId,
+                            displayName = profile.first ?: member.userId.removePrefix("@").substringBefore(':'),
+                            avatarMxcUrl = profile.second,
+                            resolvedAvatarUrl = MatrixFormatUtils.resolveMxcUrl(homeserverUrl, profile.second, 256, 256),
+                        ),
+                    )
                 }
                 if (!changed || rawItems.isEmpty()) return
                 TimelineMapper.mapTimelineItems(
@@ -2200,6 +2437,7 @@ class RealMatrixClientRepository(
                     onReplyDetailsMissing = ::requestReplyDetailsOnce,
                 )
             }
+            cacheProfilesFromMessages(mapped)
             messages.value = mapped
         }
 
@@ -2274,6 +2512,7 @@ class RealMatrixClientRepository(
                         onReplyDetailsMissing = ::requestReplyDetailsOnce,
                     )
                 }
+                cacheProfilesFromMessages(mapped)
                 messages.value = mapped
             }
         }

@@ -4,10 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.vectogram.core.model.AttachmentUploadRequest
+import com.vectogram.core.model.AuthSessionState
+import com.vectogram.core.model.DeliveryStatus
 import com.vectogram.core.model.DownloadProgress
 import com.vectogram.core.model.MatrixClientRepository
 import com.vectogram.core.model.MessageKind
 import com.vectogram.core.model.PreferencesRepository
+import com.vectogram.core.model.ReactionItem
+import com.vectogram.core.model.ReplyPreview
 import com.vectogram.core.model.RoomSummary
 import com.vectogram.core.model.StickerDiscoveryResult
 import com.vectogram.core.model.StickerItem
@@ -111,6 +115,21 @@ class ChatViewModel(
     private var markReadJob: Job? = null
     private var readLocatePagesLoaded: Int = 0
 
+    // Optimistic UI overlay state (zero-latency reactions, edits, redactions, and outgoing echoes)
+    private var rawTimelineMessages: List<TimelineMessage> = emptyList()
+    private val optimisticReactions = linkedMapOf<Pair<String, String>, Boolean>()
+    private val optimisticEdits = linkedMapOf<String, Pair<String, String?>>()
+    private val optimisticRedactions = linkedSetOf<String>()
+    private val pendingOutgoingMessages = mutableListOf<PendingOptimisticMessage>()
+    private var optimisticCounter: Long = 0L
+
+    private data class PendingOptimisticMessage(
+        val tempId: String,
+        val message: TimelineMessage,
+        val matchBody: String? = null,
+        val matchStickerMxc: String? = null,
+    )
+
     init {
         loadInitialReadMarker()
         observeRoom()
@@ -163,11 +182,13 @@ class ChatViewModel(
                     val draftFromRoom = room?.draftText
                     val shouldRestoreDraft = !draftInitialized && !draftFromRoom.isNullOrEmpty() && state.composerText.isEmpty()
                     if (room != null) draftInitialized = true
+                    val merged = computeMergedTimelineLocked(rawTimelineMessages)
                     state.copy(
                         room = room,
                         composerText = if (shouldRestoreDraft) draftFromRoom.orEmpty() else state.composerText,
+                        messages = merged,
                         displayItems = buildChatListItems(
-                            messages = state.messages,
+                            messages = merged,
                             isDirectChat = room?.isDirect == true,
                         ),
                     )
@@ -179,16 +200,173 @@ class ChatViewModel(
     private fun observeTimeline() {
         viewModelScope.launch {
             matrixRepository.observeTimeline(roomId).collectLatest { timeline ->
-                val isDirect = _uiState.value.room?.isDirect == true
-                val items = buildChatListItems(messages = timeline, isDirectChat = isDirect)
-                _uiState.update { state ->
-                    state.copy(
-                        messages = timeline,
-                        displayItems = items,
+                rawTimelineMessages = timeline
+                reconcileOptimisticOverlays(timeline)
+                publishMergedTimeline()
+            }
+        }
+    }
+
+    private fun publishMergedTimeline() {
+        val isDirect = _uiState.value.room?.isDirect == true
+        val merged = computeMergedTimelineLocked(rawTimelineMessages)
+        val items = buildChatListItems(messages = merged, isDirectChat = isDirect)
+        _uiState.update { state ->
+            state.copy(
+                messages = merged,
+                displayItems = items,
+            )
+        }
+    }
+
+    private fun reconcileOptimisticOverlays(timeline: List<TimelineMessage>) {
+        val byId = timeline.associateBy { it.eventId }
+
+        // Drop converged optimistic redactions
+        optimisticRedactions.removeAll { id ->
+            val msg = byId[id]
+            msg == null || msg.kind is MessageKind.Redacted
+        }
+
+        // Drop converged optimistic edits
+        val editIter = optimisticEdits.entries.iterator()
+        while (editIter.hasNext()) {
+            val (id, desired) = editIter.next()
+            val msg = byId[id]
+            val currentText = (msg?.kind as? MessageKind.Text)?.body
+            if (msg == null || currentText == desired.first) {
+                editIter.remove()
+            }
+        }
+
+        // Drop converged optimistic reactions
+        val reactIter = optimisticReactions.entries.iterator()
+        while (reactIter.hasNext()) {
+            val (key, desiredSentByMe) = reactIter.next()
+            val msg = byId[key.first] ?: continue
+            val currentSentByMe = msg.reactions.any { it.key == key.second && it.isSentByMe }
+            if (currentSentByMe == desiredSentByMe) {
+                reactIter.remove()
+            }
+        }
+
+        // Drop pending optimistic outgoing messages once SDK local echo or remote event appears
+        pendingOutgoingMessages.removeAll { pending ->
+            timeline.any { real ->
+                real.isMine &&
+                    kotlin.math.abs(real.timestamp - pending.message.timestamp) <= 120_000L &&
+                    when {
+                        pending.matchBody != null -> {
+                            val realBody = (real.kind as? MessageKind.Text)?.body
+                            realBody != null && stripPlainReplyFallback(realBody, real.replyTo != null) == pending.matchBody
+                        }
+                        pending.matchStickerMxc != null -> {
+                            val realMxc = (real.kind as? MessageKind.Sticker)?.mxcUrl
+                            realMxc != null && realMxc == pending.matchStickerMxc
+                        }
+                        else -> false
+                    }
+            }
+        }
+    }
+
+    private fun computeMergedTimelineLocked(raw: List<TimelineMessage>): List<TimelineMessage> {
+        val hasOverlays = optimisticRedactions.isNotEmpty() ||
+            optimisticEdits.isNotEmpty() ||
+            optimisticReactions.isNotEmpty() ||
+            pendingOutgoingMessages.isNotEmpty()
+        if (!hasOverlays) return raw
+
+        val result = ArrayList<TimelineMessage>(raw.size + pendingOutgoingMessages.size)
+        for (msg in raw) {
+            var updated = msg
+            if (msg.eventId in optimisticRedactions) {
+                updated = updated.copy(kind = MessageKind.Redacted)
+            } else {
+                val edit = optimisticEdits[msg.eventId]
+                if (edit != null && updated.kind is MessageKind.Text) {
+                    updated = updated.copy(
+                        kind = MessageKind.Text(body = edit.first, formattedHtml = edit.second),
+                        isEdited = true,
                     )
                 }
             }
+
+            // Apply any pending reaction toggles on this message
+            val matchingReactions = optimisticReactions.entries.filter { it.key.first == msg.eventId }
+            if (matchingReactions.isNotEmpty()) {
+                val mutableReactions = updated.reactions.toMutableList()
+                for ((key, desiredSentByMe) in matchingReactions) {
+                    val emoji = key.second
+                    val idx = mutableReactions.indexOfFirst { it.key == emoji }
+                    if (desiredSentByMe) {
+                        if (idx >= 0) {
+                            val existing = mutableReactions[idx]
+                            if (!existing.isSentByMe) {
+                                mutableReactions[idx] = existing.copy(
+                                    count = existing.count + 1,
+                                    isSentByMe = true,
+                                )
+                            }
+                        } else {
+                            mutableReactions += ReactionItem(
+                                key = emoji,
+                                count = 1,
+                                isSentByMe = true,
+                            )
+                        }
+                    } else if (idx >= 0) {
+                        val existing = mutableReactions[idx]
+                        if (existing.isSentByMe) {
+                            val nextCount = existing.count - 1
+                            if (nextCount <= 0) {
+                                mutableReactions.removeAt(idx)
+                            } else {
+                                mutableReactions[idx] = existing.copy(
+                                    count = nextCount,
+                                    isSentByMe = false,
+                                )
+                            }
+                        }
+                    }
+                }
+                updated = updated.copy(reactions = mutableReactions)
+            }
+            result += updated
         }
+
+        for (pending in pendingOutgoingMessages) {
+            result += pending.message
+        }
+        return result
+    }
+
+    private fun currentOwnIdentity(): Pair<String, String> {
+        val session = (matrixRepository.authState.value as? AuthSessionState.Ready)?.session
+        val userId = session?.userId ?: "@me:local"
+        val displayName = session?.displayName?.ifBlank { userId.removePrefix("@").substringBefore(':') } ?: "Me"
+        return userId to displayName
+    }
+
+    private fun buildPlainReplyPreview(target: TimelineMessage): ReplyPreview {
+        val preview = when (val kind = target.kind) {
+            is MessageKind.Text -> stripPlainReplyFallback(kind.body, target.replyTo != null)
+            is MessageKind.Image -> kind.body.ifBlank { "Photo" }
+            is MessageKind.Video -> kind.body.ifBlank { "Video" }
+            is MessageKind.Audio -> kind.body.ifBlank { "Audio" }
+            is MessageKind.File -> kind.fileName.ifBlank { "File" }
+            is MessageKind.Sticker -> kind.emoji?.takeIf { it.isNotBlank() } ?: kind.body.ifBlank { "Sticker" }
+            is MessageKind.Notice -> kind.body
+            is MessageKind.Redacted -> "Deleted message"
+            is MessageKind.UnableToDecrypt -> "Encrypted message"
+        }
+        return ReplyPreview(
+            eventId = target.eventId,
+            senderId = target.senderId,
+            senderName = target.senderName,
+            bodyPreview = preview,
+            isSticker = target.kind is MessageKind.Sticker,
+        )
     }
 
     /**
@@ -280,7 +458,7 @@ class ChatViewModel(
     fun sendCurrentText() {
         val state = _uiState.value
         val plain = state.composerText.trim()
-        if (plain.isEmpty() || state.isSending) return
+        if (plain.isEmpty()) return
 
         val formattedHtml = markdownToMatrixHtml(plain)
         val editing = state.editingMessage
@@ -292,34 +470,69 @@ class ChatViewModel(
                 composerText = "",
                 replyingTo = null,
                 editingMessage = null,
-                isSending = true,
             )
         }
 
-        viewModelScope.launch {
-            val result = if (editing != null) {
-                matrixRepository.editMessage(
+        if (editing != null) {
+            // Optimistically update edited message body immediately
+            optimisticEdits[editing.eventId] = plain to formattedHtml
+            publishMergedTimeline()
+
+            viewModelScope.launch {
+                val result = matrixRepository.editMessage(
                     roomId = roomId,
                     eventId = editing.eventId,
                     newPlainText = plain,
                     newFormattedHtml = formattedHtml,
                 )
-            } else {
-                matrixRepository.sendTextMessage(
-                    roomId = roomId,
-                    plainText = plain,
-                    formattedHtml = formattedHtml,
-                    replyToEventId = replyTarget?.eventId,
-                )
+                if (result.isFailure) {
+                    optimisticEdits.remove(editing.eventId)
+                    publishMergedTimeline()
+                    result.exceptionOrNull()?.message?.let { err ->
+                        _uiState.update { it.copy(notice = ChatNotice.Error(err)) }
+                    }
+                }
             }
-            if (editing == null) {
-                runCatching { matrixRepository.saveDraft(roomId, "") }
-            }
-            _uiState.update { current ->
-                current.copy(
-                    isSending = false,
-                    notice = result.exceptionOrNull()?.message?.let { ChatNotice.Error(it) } ?: current.notice,
-                )
+            return
+        }
+
+        // Optimistically insert local outgoing message immediately (zero waiting for server round-trip)
+        val tempId = "optimistic_txt_${++optimisticCounter}_${System.currentTimeMillis()}"
+        val (ownId, ownName) = currentOwnIdentity()
+        val optimisticMsg = TimelineMessage(
+            eventId = tempId,
+            roomId = roomId,
+            senderId = ownId,
+            senderName = ownName,
+            isMine = true,
+            timestamp = System.currentTimeMillis(),
+            kind = MessageKind.Text(body = plain, formattedHtml = formattedHtml),
+            status = DeliveryStatus.SENDING,
+            replyTo = replyTarget?.let(::buildPlainReplyPreview),
+            canEdit = true,
+            canRedact = true,
+        )
+        pendingOutgoingMessages += PendingOptimisticMessage(
+            tempId = tempId,
+            message = optimisticMsg,
+            matchBody = plain,
+        )
+        publishMergedTimeline()
+
+        viewModelScope.launch {
+            val result = matrixRepository.sendTextMessage(
+                roomId = roomId,
+                plainText = plain,
+                formattedHtml = formattedHtml,
+                replyToEventId = replyTarget?.eventId,
+            )
+            runCatching { matrixRepository.saveDraft(roomId, "") }
+            if (result.isFailure) {
+                pendingOutgoingMessages.removeAll { it.tempId == tempId }
+                publishMergedTimeline()
+                result.exceptionOrNull()?.message?.let { err ->
+                    _uiState.update { it.copy(notice = ChatNotice.Error(err)) }
+                }
             }
         }
     }
@@ -362,20 +575,40 @@ class ChatViewModel(
 
     fun deleteMessage(message: TimelineMessage) {
         _uiState.update { it.copy(activeContextMessage = null) }
+        // Optimistically mark as deleted immediately
+        optimisticRedactions.add(message.eventId)
+        publishMergedTimeline()
+
         viewModelScope.launch {
             val result = matrixRepository.redactMessage(roomId, message.eventId)
-            result.exceptionOrNull()?.message?.let { err ->
-                _uiState.update { it.copy(notice = ChatNotice.Error(err)) }
+            if (result.isFailure) {
+                optimisticRedactions.remove(message.eventId)
+                publishMergedTimeline()
+                result.exceptionOrNull()?.message?.let { err ->
+                    _uiState.update { it.copy(notice = ChatNotice.Error(err)) }
+                }
             }
         }
     }
 
     fun toggleReaction(eventId: String, emoji: String) {
         _uiState.update { it.copy(activeContextMessage = null) }
+        // Compute desired optimistic toggle state immediately
+        val currentMsg = _uiState.value.messages.firstOrNull { it.eventId == eventId }
+        val currentlySentByMe = currentMsg?.reactions?.any { it.key == emoji && it.isSentByMe } == true
+        val desiredSentByMe = !currentlySentByMe
+        val key = eventId to emoji
+        optimisticReactions[key] = desiredSentByMe
+        publishMergedTimeline()
+
         viewModelScope.launch {
             val result = matrixRepository.toggleReaction(roomId, eventId, emoji)
-            result.exceptionOrNull()?.message?.let { err ->
-                _uiState.update { it.copy(notice = ChatNotice.Error(err)) }
+            if (result.isFailure) {
+                optimisticReactions.remove(key)
+                publishMergedTimeline()
+                result.exceptionOrNull()?.message?.let { err ->
+                    _uiState.update { it.copy(notice = ChatNotice.Error(err)) }
+                }
             }
         }
     }
@@ -423,15 +656,57 @@ class ChatViewModel(
     }
 
     fun sendSticker(sticker: StickerItem) {
-        val replyToId = _uiState.value.replyingTo?.eventId
+        val replyTarget = _uiState.value.replyingTo
+        val replyToId = replyTarget?.eventId
         _uiState.update { it.copy(replyingTo = null, activeContextMessage = null) }
+
+        val tempId = "optimistic_stk_${++optimisticCounter}_${System.currentTimeMillis()}"
+        val (ownId, ownName) = currentOwnIdentity()
+        val initialResolved = sticker.mxcUrl?.let { matrixRepository.resolveMxcUrl(it) } ?: sticker.remoteUrl
+        val optimisticStickerMsg = TimelineMessage(
+            eventId = tempId,
+            roomId = roomId,
+            senderId = ownId,
+            senderName = ownName,
+            isMine = true,
+            timestamp = System.currentTimeMillis(),
+            kind = MessageKind.Sticker(
+                body = sticker.emoji ?: sticker.packRef.title ?: "Sticker",
+                mxcUrl = sticker.mxcUrl ?: sticker.remoteUrl.orEmpty(),
+                resolvedUrl = initialResolved,
+                mimeType = sticker.mimeType,
+                width = sticker.width,
+                height = sticker.height,
+                emoji = sticker.emoji,
+                packInfo = sticker.packRef,
+            ),
+            status = DeliveryStatus.SENDING,
+            replyTo = replyTarget?.let(::buildPlainReplyPreview),
+            canRedact = true,
+        )
+        pendingOutgoingMessages += PendingOptimisticMessage(
+            tempId = tempId,
+            message = optimisticStickerMsg,
+            matchStickerMxc = sticker.mxcUrl,
+        )
+        publishMergedTimeline()
+
         viewModelScope.launch {
             val uploadedResult = stickerRepository.ensureStickerMxcUploaded(sticker)
             val uploadedSticker = uploadedResult.getOrElse { err ->
+                pendingOutgoingMessages.removeAll { it.tempId == tempId }
+                publishMergedTimeline()
                 _uiState.update {
                     it.copy(notice = ChatNotice.Error(err.message ?: "Sticker upload failed"))
                 }
                 return@launch
+            }
+            // Update matchStickerMxc once uploaded so incoming server echo reconciles cleanly
+            val idx = pendingOutgoingMessages.indexOfFirst { it.tempId == tempId }
+            if (idx >= 0) {
+                pendingOutgoingMessages[idx] = pendingOutgoingMessages[idx].copy(
+                    matchStickerMxc = uploadedSticker.mxcUrl,
+                )
             }
             val sendResult = matrixRepository.sendSticker(
                 roomId = roomId,
@@ -441,6 +716,8 @@ class ChatViewModel(
             if (sendResult.isSuccess) {
                 runCatching { stickerRepository.recordStickerUsed(uploadedSticker) }
             } else {
+                pendingOutgoingMessages.removeAll { it.tempId == tempId }
+                publishMergedTimeline()
                 sendResult.exceptionOrNull()?.message?.let { err ->
                     _uiState.update { it.copy(notice = ChatNotice.Error(err)) }
                 }

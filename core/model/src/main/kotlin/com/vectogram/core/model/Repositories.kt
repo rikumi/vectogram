@@ -46,6 +46,8 @@ interface MatrixClientRepository {
         Result.failure(UnsupportedOperationException("getRoomDetails not implemented"))
     suspend fun getUserProfile(userId: String): Result<MatrixUserProfile> =
         Result.failure(UnsupportedOperationException("getUserProfile not implemented"))
+    fun getCachedRoomDetails(roomId: String): RoomDetails? = null
+    fun getCachedUserProfile(userId: String): MatrixUserProfile? = null
 
     // Chat Timeline & Messaging
     fun observeRoom(roomId: String): Flow<RoomSummary?>
