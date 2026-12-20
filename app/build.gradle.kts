@@ -20,13 +20,31 @@ android {
         }
     }
 
+    androidResources {
+        // Keep only the trilingual resources supported by Vectogram (drops 80+ unused locales from AndroidX)
+        localeFilters += listOf("en", "zh-rCN", "zh-rTW")
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            if (project.findProperty("includeX86")?.toString()?.toBoolean() == true) {
+                include("x86_64")
+            }
+            isUniversalApk = false
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            isCrunchPngs = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
+                "proguard-rules.pro",
             )
             signingConfig = signingConfigs.getByName("debug")
         }
@@ -47,12 +65,33 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Compress libmatrix_sdk_ffi.so (~47MB -> ~20MB per ABI) inside APK
+            useLegacyPackaging = true
+            excludes += listOf(
+                "**/mips/**",
+                "**/mips64/**",
+                "**/armeabi/**",
+                "**/x86/**",
+            )
+        }
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += listOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/*.version",
+                "/META-INF/*.kotlin_module",
+                "/META-INF/CHANGES",
+                "/META-INF/README.md",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "DebugProbesKt.bin",
+                "kotlin/**",
+                "**/*.kotlin_metadata",
+                "**/*.kotlin_builtins",
+            )
         }
     }
 }
-
 
 dependencies {
     implementation(project(":core:model"))

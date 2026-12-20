@@ -1,9 +1,9 @@
-# R8 optimization & aggressive Miuix pruning
+# R8 optimization & aggressive Miuix / unused Matrix SDK pruning
 -optimizationpasses 5
 -allowaccessmodification
 
 # Keep Kotlinx Serialization generated serializers
--keepattributes *Annotation*, InnerClasses
+-keepattributes *Annotation*, InnerClasses, Signature
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
@@ -19,20 +19,27 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# Matrix Rust SDK / JNA / UniFFI / rustls-platform-verifier JNI
+# Precise JNA / UniFFI keep rules (allows R8 to prune unused Matrix SDK wrapper classes)
 -keep class com.sun.jna.** { *; }
--keep class * implements com.sun.jna.** { *; }
--keep class uniffi.** { *; }
--keep class org.matrix.rustcomponents.** { *; }
+-keep class * implements com.sun.jna.Library { *; }
+-keep class * implements com.sun.jna.Callback { *; }
+-keep class * extends com.sun.jna.Structure { *; }
+-keep class * extends com.sun.jna.Structure$ByValue { *; }
+-keep class * extends com.sun.jna.Structure$ByReference { *; }
+-keep class * extends com.sun.jna.PointerType { *; }
+
+# Direct JNI bridges called from libmatrix_sdk_ffi.so
 -keep,includedescriptorclasses class org.matrix.rustsdk.** { *; }
 -keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }
+
 -dontwarn com.sun.jna.**
 -dontwarn java.awt.**
 -dontwarn javax.naming.**
 -dontwarn org.slf4j.**
 
-# Explicitly allow R8 to prune all unused Miuix icons and components
+# Strip verbose debug logs in release builds
 -assumenosideeffects class android.util.Log {
     public static int d(...);
     public static int v(...);
+    public static int i(...);
 }
