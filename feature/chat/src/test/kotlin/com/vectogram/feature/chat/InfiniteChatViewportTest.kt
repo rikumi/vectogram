@@ -252,6 +252,12 @@ class InfiniteChatViewportTest {
             AsyncMessageRenderCache.prepare(item.message)
         }
         assertTrue("Cache size should remain bounded <= 256", AsyncMessageRenderCache.sizeForTest() <= 256)
+
+        // Local echo -> remote eventId transition in the same minute must hit the exact same cache key
+        val localEcho = sample.copy(eventId = "txn_local_123")
+        val remoteEcho = sample.copy(eventId = "\$remote_server_456")
+        val preparedEcho = AsyncMessageRenderCache.prepare(localEcho)
+        assertEquals(preparedEcho, AsyncMessageRenderCache.peek(remoteEcho))
     }
 
     @Test
@@ -264,5 +270,59 @@ class InfiniteChatViewportTest {
         assertTrue(computeReplyQuoteCornerRadiusDp(16) > computeReplyQuoteCornerRadiusDp(4))
         assertEquals(2f, computeReplyQuoteCornerRadiusDp(2), 0.01f)
         assertTrue(computeStandaloneReplyCardCornerRadiusDp(20) > computeStandaloneReplyCardCornerRadiusDp(6))
+    }
+
+    @Test
+    fun `context menu anchors below or above message without overlapping spotlighted message`() {
+        // Message near upper-middle: plenty of space below -> menu below message, reactions above
+        val below = computeContextMenuPlacement(
+            anchorTopPx = 400,
+            anchorHeightPx = 120,
+            reactionHeightPx = 90,
+            menuHeightPx = 320,
+            safeTopPx = 80,
+            safeBottomPx = 1800,
+            gapPx = 16,
+        )
+        assertFalse(below.menuAboveMessage)
+        assertEquals(400, below.messageTopPx)
+        assertEquals(536, below.menuTopPx)
+        assertTrue(below.reactionTopPx!! + 90 <= below.messageTopPx)
+
+        // Message near bottom: no space below -> menu above message, reactions above menu
+        val above = computeContextMenuPlacement(
+            anchorTopPx = 1620,
+            anchorHeightPx = 120,
+            reactionHeightPx = 90,
+            menuHeightPx = 320,
+            safeTopPx = 80,
+            safeBottomPx = 1800,
+            gapPx = 16,
+        )
+        assertTrue(above.menuAboveMessage)
+        assertEquals(1620, above.messageTopPx)
+        assertTrue(above.menuTopPx + 320 <= above.messageTopPx)
+        assertTrue(above.reactionTopPx!! + 90 <= above.menuTopPx)
+    }
+
+    @Test
+    fun `interactive swipe back uses combined velocity and position like Telegram`() {
+        val width = 1080f
+        val density = 3f // 1dp = 3px
+
+        // Small slow drag -> cancel
+        assertFalse(shouldCompleteSwipeBack(offsetX = 120f, velocityX = 80f, containerWidthPx = width, densityDpToPx = density))
+
+        // Drag past 35% with 0 velocity -> complete
+        assertTrue(shouldCompleteSwipeBack(offsetX = 400f, velocityX = 0f, containerWidthPx = width, densityDpToPx = density))
+
+        // Past halfway, but user rapidly flicks back left -> cancel
+        assertFalse(shouldCompleteSwipeBack(offsetX = 620f, velocityX = -1800f, containerWidthPx = width, densityDpToPx = density))
+
+        // Short drag + fast rightward fling -> complete
+        assertTrue(shouldCompleteSwipeBack(offsetX = 110f, velocityX = 1400f, containerWidthPx = width, densityDpToPx = density))
+
+        // Moderate drag (28%) + moderate rightward speed -> combined projection completes
+        assertTrue(shouldCompleteSwipeBack(offsetX = 310f, velocityX = 1000f, containerWidthPx = width, densityDpToPx = density))
     }
 }

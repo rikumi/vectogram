@@ -12,7 +12,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,10 +53,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -135,6 +140,8 @@ fun ChatScreen(
     }
     var showAttachSheet by remember { mutableStateOf(false) }
     var activeVideoPlayer by remember { mutableStateOf<InAppVideoPlayerState?>(null) }
+    var activeContextBounds by remember { mutableStateOf<Rect?>(null) }
+    var activeContextListItem by remember { mutableStateOf<ChatListItem.MessageItem?>(null) }
 
     val safController = rememberSafMediaController(
         onAttachmentReady = { request ->
@@ -262,7 +269,18 @@ fun ChatScreen(
     }
 
     val colors = VectogramTheme.colors
+    val swipeBackEnabled = uiState.activeContextMessage == null &&
+        uiState.lightboxImage == null &&
+        activeVideoPlayer == null &&
+        !showAttachSheet &&
+        !uiState.showStickerImportDialog &&
+        uiState.stickerDiscovery is StickerDiscoveryUiState.Hidden
 
+    InteractiveSwipeBackContainer(
+        enabled = swipeBackEnabled,
+        onSwipeBack = onNavigateBack,
+        modifier = Modifier.fillMaxSize(),
+    ) {
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = colors.chatBackground,
@@ -355,7 +373,7 @@ fun ChatScreen(
                     initialReadEventId = uiState.initialReadEventId,
                     onVisibleBottomMessageChanged = chatViewModel::onVisibleBottomMessageChanged,
                     modifier = Modifier.fillMaxSize(),
-                ) { item, isFastScrolling ->
+                ) { item ->
                     when (item) {
                         is ChatListItem.DateHeader -> {
                             DateDividerCapsule(
@@ -379,26 +397,26 @@ fun ChatScreen(
                                 -> 1.5.dp
                             }
 
+                            var rowBoundsInRoot by remember(message.eventId) { mutableStateOf<Rect?>(null) }
+                            val openContextForItem: () -> Unit = {
+                                if (message.kind !is MessageKind.Notice) {
+                                    activeContextBounds = rowBoundsInRoot
+                                    activeContextListItem = item
+                                    chatViewModel.openContextMenu(message)
+                                }
+                            }
+
                             val rowContent: @Composable () -> Unit = {
                                 MessageBubbleRow(
                                     item = item,
                                     isDirectChat = isDirect,
                                     isHighlighted = isHighlighted,
-                                    isFastScrolling = isFastScrolling,
                                     autoDownloadImages = uiState.preferences.autoDownloadImages,
                                     bubbleCornerRadiusDp = uiState.preferences.bubbleCornerRadiusDp,
                                     downloads = uiState.downloads,
-                                    resolveMxcUrl = { mxc -> chatViewModel.resolveMxcUrl(mxc) },
-                                    onMessageClick = {
-                                        if (message.kind !is MessageKind.Notice) {
-                                            chatViewModel.openContextMenu(message)
-                                        }
-                                    },
-                                    onMessageLongClick = {
-                                        if (message.kind !is MessageKind.Notice) {
-                                            chatViewModel.openContextMenu(message)
-                                        }
-                                    },
+                                    resolveMxcUrl = chatViewModel::resolveMxcUrl,
+                                    onMessageClick = openContextForItem,
+                                    onMessageLongClick = openContextForItem,
                                     onReplyQuoteClick = { replyEventId ->
                                         jumpToRepliedMessage(replyEventId)
                                     },
@@ -456,14 +474,20 @@ fun ChatScreen(
                             }
 
                             Box(modifier = Modifier.padding(top = topSpacing)) {
-                                if (message.kind is MessageKind.Notice || message.kind is MessageKind.Redacted) {
-                                    rowContent()
-                                } else {
-                                    SwipeToReplyRow(
-                                        key = message.eventId,
-                                        onSwipeReplyTriggered = { chatViewModel.startReply(message) },
-                                        content = rowContent,
-                                    )
+                                Box(
+                                    modifier = Modifier.onGloballyPositioned { coords ->
+                                        rowBoundsInRoot = coords.boundsInRoot()
+                                    },
+                                ) {
+                                    if (message.kind is MessageKind.Notice || message.kind is MessageKind.Redacted) {
+                                        rowContent()
+                                    } else {
+                                        SwipeToReplyRow(
+                                            key = message.eventId,
+                                            onSwipeReplyTriggered = { chatViewModel.startReply(message) },
+                                            content = rowContent,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -528,36 +552,110 @@ fun ChatScreen(
                 else -> null
             }
 
+            val spotlightItem = remember(activeContext, activeContextListItem, uiState.displayItems) {
+                val matched = uiState.displayItems.firstOrNull {
+                    it is ChatListItem.MessageItem && it.message.eventId == activeContext.eventId
+                } as? ChatListItem.MessageItem
+                matched ?: activeContextListItem?.takeIf { it.message.eventId == activeContext.eventId }
+                    ?: ChatListItem.MessageItem(
+                        message = activeContext,
+                        groupPosition = BubbleGroupPosition.SINGLE,
+                        showSenderHeader = uiState.room?.isDirect != true && !activeContext.isMine,
+                        showAvatar = uiState.room?.isDirect != true && !activeContext.isMine,
+                        hasTail = true,
+                    )
+            }
+            val dismissContextOverlay: () -> Unit = {
+                activeContextBounds = null
+                activeContextListItem = null
+                chatViewModel.dismissContextMenu()
+            }
+
             MessageContextOverlay(
                 message = activeContext,
+                anchorBoundsInRoot = activeContextBounds,
                 isStickerFavorited = isFavorited,
-                onDismiss = chatViewModel::dismissContextMenu,
+                onDismiss = dismissContextOverlay,
                 onSelectReaction = { emoji ->
                     chatViewModel.toggleReaction(activeContext.eventId, emoji)
+                    activeContextBounds = null
+                    activeContextListItem = null
                 },
-                onReply = { chatViewModel.startReply(activeContext) },
+                onReply = {
+                    activeContextBounds = null
+                    activeContextListItem = null
+                    chatViewModel.startReply(activeContext)
+                },
                 onCopy = copyableText?.let { text ->
                     {
-                        chatViewModel.dismissContextMenu()
+                        dismissContextOverlay()
                         copyToClipboard(text)
                     }
                 },
                 onToggleFavoriteSticker = stickerItem?.let { item ->
-                    { chatViewModel.toggleFavoriteSticker(item) }
+                    {
+                        activeContextBounds = null
+                        activeContextListItem = null
+                        chatViewModel.toggleFavoriteSticker(item)
+                    }
                 },
                 onViewStickerPack = stickerKind?.let { kind ->
-                    { chatViewModel.onStickerTapped(kind) }
+                    {
+                        activeContextBounds = null
+                        activeContextListItem = null
+                        chatViewModel.onStickerTapped(kind)
+                    }
                 },
-                onSaveAttachmentViaSaf = savableAttachment,
+                onSaveAttachmentViaSaf = savableAttachment?.let { saveAction ->
+                    {
+                        activeContextBounds = null
+                        activeContextListItem = null
+                        saveAction()
+                    }
+                },
                 onEdit = if (activeContext.canEdit && activeContext.kind is MessageKind.Text) {
-                    { chatViewModel.startEdit(activeContext) }
+                    {
+                        activeContextBounds = null
+                        activeContextListItem = null
+                        chatViewModel.startEdit(activeContext)
+                    }
                 } else {
                     null
                 },
                 onDelete = if (activeContext.canRedact && activeContext.kind !is MessageKind.Redacted) {
-                    { chatViewModel.deleteMessage(activeContext) }
+                    {
+                        activeContextBounds = null
+                        activeContextListItem = null
+                        chatViewModel.deleteMessage(activeContext)
+                    }
                 } else {
                     null
+                },
+                spotlightMessageContent = {
+                    MessageBubbleRow(
+                        item = spotlightItem,
+                        isDirectChat = uiState.room?.isDirect == true,
+                        isHighlighted = false,
+                        autoDownloadImages = uiState.preferences.autoDownloadImages,
+                        bubbleCornerRadiusDp = uiState.preferences.bubbleCornerRadiusDp,
+                        downloads = uiState.downloads,
+                        resolveMxcUrl = chatViewModel::resolveMxcUrl,
+                        onMessageClick = dismissContextOverlay,
+                        onMessageLongClick = {},
+                        onReplyQuoteClick = {},
+                        onToggleReaction = {},
+                        onCopyCode = ::copyToClipboard,
+                        onOpenImageLightbox = {},
+                        onOpenOrDownloadVideo = { _, _ -> },
+                        onAutoCacheVideo = {},
+                        onSaveVideoViaSaf = {},
+                        onDownloadAudio = { _, _ -> },
+                        onOpenOrDownloadFile = {},
+                        onSaveFileViaSaf = {},
+                        onStickerTap = {},
+                        onOpenSecuritySettings = {},
+                        onSenderClick = {},
+                    )
                 },
             )
         }
@@ -628,6 +726,7 @@ fun ChatScreen(
                 onDiscover = chatViewModel::discoverTelegramPackByInput,
             )
         }
+    }
     }
 }
 
@@ -920,24 +1019,54 @@ private fun SwipeToReplyRow(
         modifier = Modifier
             .fillMaxWidth()
             .pointerInput(key) {
-                detectHorizontalDragGestures(
-                    onDragStart = {
-                        thresholdCrossed = false
-                    },
-                    onHorizontalDrag = { change, dragAmount ->
-                        val current = offsetX.value
-                        if (dragAmount < 0f || current < 0f) {
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val pointerId = down.id
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var lockedLeftSwipe = false
+                    thresholdCrossed = false
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) break
+
+                        val delta = change.positionChange()
+                        if (!lockedLeftSwipe) {
+                            if (change.isConsumed) break
+                            totalDx += delta.x
+                            totalDy += delta.y
+
+                            if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
+                                // Vertical scroll -> yield
+                                break
+                            }
+                            if (totalDx > touchSlop && totalDx > abs(totalDy)) {
+                                // Rightward swipe -> yield untouched to InteractiveSwipeBackContainer!
+                                break
+                            }
+                            if (totalDx < -touchSlop && abs(totalDx) > abs(totalDy) * 1.15f) {
+                                lockedLeftSwipe = true
+                                change.consume()
+                                val initial = (totalDx + touchSlop).coerceIn(-maxDragPx, 0f)
+                                scope.launch { offsetX.snapTo(initial) }
+                            }
+                        } else {
                             change.consume()
+                            val current = offsetX.value
                             val resistance = (1f - (abs(current) / maxDragPx).coerceIn(0f, 0.85f))
-                            val next = (current + dragAmount * resistance).coerceIn(-maxDragPx, 0f)
+                            val next = (current + delta.x * resistance).coerceIn(-maxDragPx, 0f)
                             scope.launch { offsetX.snapTo(next) }
                             if (!thresholdCrossed && abs(next) >= thresholdPx) {
                                 thresholdCrossed = true
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             }
                         }
-                    },
-                    onDragEnd = {
+                    }
+
+                    if (lockedLeftSwipe) {
                         val shouldReply = thresholdCrossed
                         thresholdCrossed = false
                         scope.launch {
@@ -952,20 +1081,8 @@ private fun SwipeToReplyRow(
                         if (shouldReply) {
                             onSwipeReplyTriggered()
                         }
-                    },
-                    onDragCancel = {
-                        thresholdCrossed = false
-                        scope.launch {
-                            offsetX.animateTo(
-                                targetValue = 0f,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    stiffness = Spring.StiffnessMedium,
-                                ),
-                            )
-                        }
-                    },
-                )
+                    }
+                }
             },
     ) {
         // Right-side circular reply icon scaling and fading in during left swipe
@@ -1010,7 +1127,6 @@ private fun MessageBubbleRow(
     item: ChatListItem.MessageItem,
     isDirectChat: Boolean,
     isHighlighted: Boolean,
-    isFastScrolling: Boolean,
     autoDownloadImages: Boolean,
     bubbleCornerRadiusDp: Int,
     downloads: Map<String, DownloadProgress>,
@@ -1247,7 +1363,6 @@ private fun MessageBubbleRow(
                         status = message.status,
                         onTapOpenPlayer = { onOpenOrDownloadVideo(silentVideo, true) },
                         onLongPress = onMessageLongClick,
-                        deferPlayback = isFastScrolling,
                     )
                 }
             } else {
