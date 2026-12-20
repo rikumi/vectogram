@@ -190,8 +190,13 @@ class RealMatrixClientRepository(
     private val liveRoomEntries = mutableListOf<Room>()
     private val localDrafts = ConcurrentHashMap<String, String>()
     private val roomTimelines = ConcurrentHashMap<String, RoomTimelineHolder>()
+    private val subscribedRoomIds = ConcurrentHashMap.newKeySet<String>()
     private val mediaSourcesByMxc = ConcurrentHashMap<String, MediaSource>()
     private var refreshRoomsJob: Job? = null
+    private var syncRestartJob: Job? = null
+    private var syncRestartAttempts: Int = 0
+    @Volatile
+    private var lastSyncServiceState: SyncServiceState = SyncServiceState.IDLE
 
     private val mediaCacheDir: File by lazy {
         File(appContext.cacheDir, "vectogram_media").apply { mkdirs() }
@@ -831,7 +836,46 @@ class RealMatrixClientRepository(
         return rooms.map { list -> list.firstOrNull { it.roomId == roomId } }
     }
 
+    override fun ensureSyncRunning() {
+        val service = syncService ?: return
+        val state = lastSyncServiceState
+        if (state == SyncServiceState.RUNNING) {
+            scope.launch { applyRoomSubscriptions() }
+            return
+        }
+        scope.launch {
+            runCatching {
+                service.start()
+                applyRoomSubscriptions()
+                scheduleRoomRefresh()
+            }
+        }
+    }
+
+    private fun subscribeRoomForLiveUpdates(roomId: String) {
+        if (roomId.isBlank()) return
+        subscribedRoomIds.add(roomId)
+        scope.launch {
+            applyRoomSubscriptions()
+            if (lastSyncServiceState != SyncServiceState.RUNNING) {
+                runCatching { syncService?.start() }
+            }
+        }
+    }
+
+    private suspend fun applyRoomSubscriptions() {
+        val rlService = roomListService ?: return
+        val ids = subscribedRoomIds.toList()
+        if (ids.isEmpty()) return
+        runCatching {
+            rlService.setRoomSubscriptions(ids)
+        }.onFailure { err ->
+            android.util.Log.w("VectogramSync", "setRoomSubscriptions failed for $ids", err)
+        }
+    }
+
     override fun observeTimeline(roomId: String): Flow<List<TimelineMessage>> {
+        subscribeRoomForLiveUpdates(roomId)
         val holder = roomTimelines[roomId]
         if (holder != null) {
             return holder.messages.asStateFlow()
@@ -840,6 +884,7 @@ class RealMatrixClientRepository(
         scope.launch {
             runCatching {
                 val created = getOrCreateTimelineHolder(roomId)
+                subscribeRoomForLiveUpdates(roomId)
                 created.messages.collect { messages ->
                     stateFlow.value = messages
                 }
@@ -1397,12 +1442,20 @@ class RealMatrixClientRepository(
         refreshRoomsJob?.cancel()
         refreshRoomsJob = null
 
+        refreshRoomsJob?.cancel()
+        refreshRoomsJob = null
+        syncRestartJob?.cancel()
+        syncRestartJob = null
+        syncRestartAttempts = 0
+        lastSyncServiceState = SyncServiceState.IDLE
+
         val handles = synchronized(activeTaskHandles) {
             activeTaskHandles.toList().also { activeTaskHandles.clear() }
         }
         handles.forEach { runCatching { it.cancel(); it.destroy() } }
 
         roomTimelines.keys.toList().forEach { closeRoomTimeline(it) }
+        subscribedRoomIds.clear()
         roomListMutex.withLock { liveRoomEntries.clear() }
 
         runCatching { syncService?.stop() }
@@ -1434,13 +1487,30 @@ class RealMatrixClientRepository(
 
     private suspend fun startSlidingSync(client: Client, homeserver: String): Boolean {
         return runCatching {
-            val service = client.syncService().finish()
+            val service = client.syncService()
+                .withRoomListTimelineLimit(20u)
+                .finish()
             syncService = service
+            syncRestartAttempts = 0
 
             val stateHandle = service.state(object : SyncServiceStateObserver {
                 override fun onUpdate(state: SyncServiceState) {
-                    if (state == SyncServiceState.RUNNING) {
-                        scheduleRoomRefresh()
+                    lastSyncServiceState = state
+                    when (state) {
+                        SyncServiceState.RUNNING -> {
+                            syncRestartAttempts = 0
+                            syncRestartJob?.cancel()
+                            scope.launch { applyRoomSubscriptions() }
+                            scheduleRoomRefresh()
+                        }
+                        SyncServiceState.ERROR,
+                        SyncServiceState.TERMINATED,
+                        SyncServiceState.OFFLINE,
+                        -> {
+                            android.util.Log.w("VectogramSync", "SyncService entered $state, scheduling auto-restart")
+                            scheduleSyncRestart(service)
+                        }
+                        SyncServiceState.IDLE -> Unit
                     }
                 }
             })
@@ -1452,6 +1522,7 @@ class RealMatrixClientRepository(
             val rlStateHandle = rlService.state(object : RoomListServiceStateListener {
                 override fun onUpdate(state: RoomListServiceState) {
                     if (state == RoomListServiceState.RUNNING) {
+                        scope.launch { applyRoomSubscriptions() }
                         scheduleRoomRefresh()
                     }
                 }
@@ -1501,6 +1572,8 @@ class RealMatrixClientRepository(
             )
             registerTaskHandle(entriesResult.entriesStream())
 
+            // Apply subscriptions for any rooms already opened while sync was starting up
+            applyRoomSubscriptions()
             service.start()
 
             // Wait briefly for initial room entries to arrive
@@ -1511,6 +1584,25 @@ class RealMatrixClientRepository(
             }
             true
         }.getOrDefault(false)
+    }
+
+    private fun scheduleSyncRestart(service: SyncService) {
+        if (syncService !== service) return
+        if (syncRestartJob?.isActive == true) return
+        syncRestartJob = scope.launch {
+            val attempt = syncRestartAttempts.coerceAtMost(4)
+            syncRestartAttempts += 1
+            val backoffMs = (2_000L shl attempt).coerceAtMost(20_000L)
+            delay(backoffMs)
+            if (syncService !== service) return@launch
+            if (lastSyncServiceState == SyncServiceState.RUNNING) return@launch
+            runCatching {
+                service.start()
+                applyRoomSubscriptions()
+            }.onFailure { err ->
+                android.util.Log.w("VectogramSync", "SyncService restart attempt $attempt failed", err)
+            }
+        }
     }
 
     private suspend fun startLegacySyncV2(client: Client, homeserver: String) {

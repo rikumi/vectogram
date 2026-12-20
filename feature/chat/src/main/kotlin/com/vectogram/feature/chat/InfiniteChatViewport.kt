@@ -19,8 +19,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +48,14 @@ import com.vectogram.core.model.TimelineMessage
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/**
+ * Scoped scroll-velocity state holder so only heavy newly-entering media (e.g. unmounted silent
+ * videos) read fast-scrolling state, preventing stickers and text bubbles from recomposing on scroll.
+ */
+internal val LocalChatFastScrollingState = compositionLocalOf<State<Boolean>> {
+    mutableStateOf(false)
+}
 
 /**
  * Placement record for a single item currently intersecting the visible viewport `[0, viewportHeightPx]`.
@@ -150,7 +161,10 @@ class RelativeScrollEngine(
         }
         val effectiveViewport = if (viewportHeightPx > 0) viewportHeightPx else lastViewportHeightPx
 
-        val datasetChanged = newChronologicalItems !== chronologicalItems
+        val datasetChanged = newChronologicalItems !== chronologicalItems ||
+            newChronologicalItems.size != chronologicalItems.size ||
+            newChronologicalItems.lastOrNull()?.stableKey != chronologicalItems.lastOrNull()?.stableKey ||
+            newChronologicalItems.firstOrNull()?.stableKey != chronologicalItems.firstOrNull()?.stableKey
         if (datasetChanged) {
             val previousLatestKey = chronologicalItems.lastOrNull()?.stableKey
             val wasEmpty = chronologicalItems.isEmpty()
@@ -175,15 +189,18 @@ class RelativeScrollEngine(
             }
 
             val currentAnchor = anchorKey
-            val newLatestKey = newChronologicalItems.last().stableKey
+            val newLatestItem = newChronologicalItems.last()
+            val newLatestKey = newLatestItem.stableKey
+            val isNewOwnMessage = (newLatestItem as? ChatListItem.MessageItem)?.message?.isMine == true
 
             when {
                 wasEmpty || currentAnchor == null || !indexByKey.containsKey(currentAnchor) -> {
                     positionInitially(effectiveViewport, initialReadEventId)
                 }
 
-                isNearLatest && previousLatestKey != null && previousLatestKey != newLatestKey && effectiveViewport > 0 -> {
-                    // User was parked at the bottom and a newer message arrived -> stay docked at bottom
+                previousLatestKey != null && previousLatestKey != newLatestKey && effectiveViewport > 0 &&
+                    (isNearLatest || isNewOwnMessage) -> {
+                    // User was near the bottom (or sent a new message themselves) -> keep latest visible at bottom
                     anchorToLatestInternal(effectiveViewport)
                 }
 
@@ -642,8 +659,18 @@ class RelativeScrollEngine(
         val anchorIdx = resolveAnchorIndex() ?: return
         val (_, lastBottom) = computeExtentsRelativeToViewport(anchorIdx, anchorBottomPx)
         val distanceFromBottom = lastBottom - (viewportHeightPx - bottomPaddingPx)
-        val threshold = (defaultItemHeightPx * 0.45f).coerceAtLeast(36f)
+        val threshold = (defaultItemHeightPx * 1.15f).coerceAtLeast(96f)
         isNearLatest = distanceFromBottom <= threshold
+    }
+
+    /**
+     * Distance in pixels between the bottom of the newest loaded message and the viewport bottom edge.
+     */
+    fun computeDistanceFromLatestPx(viewportHeightPx: Int = lastViewportHeightPx): Float {
+        if (viewportHeightPx <= 0 || chronologicalItems.isEmpty()) return 0f
+        val anchorIdx = resolveAnchorIndex() ?: return 0f
+        val (_, lastBottom) = computeExtentsRelativeToViewport(anchorIdx, anchorBottomPx)
+        return (lastBottom - (viewportHeightPx - bottomPaddingPx)).coerceAtLeast(0f)
     }
 
     private fun bumpVersion() {
@@ -672,22 +699,31 @@ fun InfiniteChatViewport(
     initialReadEventId: String? = null,
     onVisibleBottomMessageChanged: (TimelineMessage) -> Unit = {},
     horizontalPadding: Dp = 8.dp,
-    itemContent: @Composable (item: ChatListItem, isFastScrolling: Boolean) -> Unit,
+    itemContent: @Composable (item: ChatListItem) -> Unit,
 ) {
     val colors = VectogramTheme.colors
     val density = LocalDensity.current
     val horizontalPadPx = with(density) { horizontalPadding.roundToPx() }
 
-    var isFastScrolling by remember { mutableStateOf(false) }
+    val fastScrollingState = remember { mutableStateOf(false) }
     var lastDeltaEventTimeMs by remember { mutableLongStateOf(0L) }
     var showScrollToBottom by remember { mutableStateOf(false) }
 
     // Automatically relax fast-scrolling flag shortly after scrolling decelerates/stops
     LaunchedEffect(lastDeltaEventTimeMs) {
-        if (isFastScrolling) {
+        if (fastScrollingState.value) {
             delay(140L)
-            isFastScrolling = false
+            fastScrollingState.value = false
         }
+    }
+
+    // Ensure any dataset or initial-read change bumps layoutVersion so SubcomposeLayout always
+    // re-measures and immediately renders newly arriving real-time messages.
+    LaunchedEffect(chronologicalItems, initialReadEventId) {
+        engine.syncItems(
+            newChronologicalItems = chronologicalItems,
+            initialReadEventId = initialReadEventId,
+        )
     }
 
     // Safely run background prefetching, top-edge pagination, scroll-to-bottom visibility,
@@ -695,7 +731,8 @@ fun InfiniteChatViewport(
     val currentVersion = engine.layoutVersion
     LaunchedEffect(currentVersion, chronologicalItems, initialReadEventId, hasMoreHistory, isLoadingOlder) {
         val vpHeight = engine.lastViewportHeightPx
-        showScrollToBottom = !engine.isNearLatest && chronologicalItems.isNotEmpty()
+        showScrollToBottom = chronologicalItems.isNotEmpty() &&
+            engine.computeDistanceFromLatestPx(vpHeight) > 48f
         if (vpHeight <= 0 || chronologicalItems.isEmpty()) return@LaunchedEffect
 
         val visible = engine.computeVisibleWindow(vpHeight)
@@ -718,15 +755,17 @@ fun InfiniteChatViewport(
 
     val scrollableState = rememberScrollableState { delta ->
         if (abs(delta) > 42f) {
-            isFastScrolling = true
+            fastScrollingState.value = true
             lastDeltaEventTimeMs = System.currentTimeMillis()
         }
         val consumed = engine.applyRelativeScroll(deltaY = delta)
-        showScrollToBottom = !engine.isNearLatest && chronologicalItems.isNotEmpty()
+        showScrollToBottom = chronologicalItems.isNotEmpty() &&
+            engine.computeDistanceFromLatestPx() > 48f
         consumed
     }
     val flingBehavior = ScrollableDefaults.flingBehavior()
 
+    CompositionLocalProvider(LocalChatFastScrollingState provides fastScrollingState) {
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -770,7 +809,7 @@ fun InfiniteChatViewport(
                     val key = v.item.stableKey
                     if (placeableByKey.containsKey(key)) continue
                     val measurables = subcompose(slotId = key) {
-                        itemContent(v.item, isFastScrolling)
+                        itemContent(v.item)
                     }
                     val placeable = measurables.firstOrNull()?.measure(itemConstraints) ?: continue
                     placeableByKey[key] = placeable
@@ -869,5 +908,6 @@ fun InfiniteChatViewport(
                 }
             }
         }
+    }
     }
 }

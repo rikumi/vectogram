@@ -46,6 +46,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        (application as? VectogramApplication)?.container?.matrixRepository?.ensureSyncRunning()
+    }
+
     private fun applyAppLanguage(language: AppLanguage) {
         val locales = if (language == AppLanguage.SYSTEM || language.languageTag.isBlank()) {
             LocaleListCompat.getEmptyLocaleList()

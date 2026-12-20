@@ -17,6 +17,7 @@ interface MatrixClientRepository {
     ): LoginResult
     suspend fun logout()
     suspend fun startInitialSync()
+    fun ensureSyncRunning() {}
 
     // Key Recovery & Cross-Signing Verification
     suspend fun recoverKeys(recoveryKey: String): Result<Unit>

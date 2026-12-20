@@ -166,11 +166,18 @@ fun ImageAttachmentBubbleContent(
             contentAlignment = Alignment.Center,
         ) {
             if (manualLoadRequested && modelSource != null) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
+                val imageRequest = remember(context, modelSource) {
+                    val cacheKey = modelSource.toString()
+                    ImageRequest.Builder(context)
                         .data(modelSource)
-                        .crossfade(true)
-                        .build(),
+                        .memoryCacheKey(cacheKey)
+                        .diskCacheKey(cacheKey)
+                        .placeholderMemoryCacheKey(cacheKey)
+                        .crossfade(false)
+                        .build()
+                }
+                AsyncImage(
+                    model = imageRequest,
                     imageLoader = imageLoader,
                     contentDescription = image.body.ifBlank { stringResource(DesignR.string.attach_photo_label) },
                     contentScale = ContentScale.Crop,
@@ -282,8 +289,18 @@ fun VideoAttachmentBubbleContent(
                 ),
         ) {
             if (!thumbnailUrl.isNullOrBlank()) {
+                val context = LocalContext.current
+                val thumbRequest = remember(context, thumbnailUrl) {
+                    ImageRequest.Builder(context)
+                        .data(thumbnailUrl)
+                        .memoryCacheKey(thumbnailUrl)
+                        .diskCacheKey(thumbnailUrl)
+                        .placeholderMemoryCacheKey(thumbnailUrl)
+                        .crossfade(false)
+                        .build()
+                }
                 AsyncImage(
-                    model = thumbnailUrl,
+                    model = thumbRequest,
                     contentDescription = video.body.ifBlank { stringResource(DesignR.string.attach_video_label) },
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
@@ -732,11 +749,17 @@ fun StickerBubbleContent(
         contentAlignment = Alignment.Center,
     ) {
         if (!resolvedUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
+            val stickerRequest = remember(context, resolvedUrl) {
+                ImageRequest.Builder(context)
                     .data(resolvedUrl)
-                    .crossfade(true)
-                    .build(),
+                    .memoryCacheKey(resolvedUrl)
+                    .diskCacheKey(resolvedUrl)
+                    .placeholderMemoryCacheKey(resolvedUrl)
+                    .crossfade(false)
+                    .build()
+            }
+            AsyncImage(
+                model = stickerRequest,
                 imageLoader = imageLoader,
                 contentDescription = sticker.body.ifBlank { stringResource(DesignR.string.attach_sticker_label) },
                 contentScale = ContentScale.Fit,
@@ -772,6 +795,7 @@ fun MediaOverlayTimePill(
     val compactTextStyle = TextStyle(
         fontSize = 9.5.sp,
         lineHeight = 11.sp,
+        fontFeatureSettings = "tnum",
         platformStyle = PlatformTextStyle(includeFontPadding = false),
         lineHeightStyle = LineHeightStyle(
             alignment = LineHeightStyle.Alignment.Center,
@@ -823,6 +847,7 @@ fun MessageMetaRow(
     val compactMetaStyle = TextStyle(
         fontSize = 10.sp,
         lineHeight = 11.5.sp,
+        fontFeatureSettings = "tnum",
         platformStyle = PlatformTextStyle(includeFontPadding = false),
         lineHeightStyle = LineHeightStyle(
             alignment = LineHeightStyle.Alignment.Center,
@@ -865,43 +890,53 @@ fun DeliveryStatusIcon(
     dangerTint: Color,
     compact: Boolean = false,
 ) {
+    // Fixed outer box guarantees identical layout width across SENDING -> SENT -> DELIVERED -> READ
+    // so outgoing message bubbles never shift width or re-wrap lines when status updates.
+    val boxW = if (compact) 14.dp else 16.dp
+    val boxH = if (compact) 13.dp else 15.dp
     val clockSize = if (compact) 11.dp else 13.dp
     val singleSize = if (compact) 12.dp else 14.dp
     val doubleSize = if (compact) 13.dp else 15.dp
-    when (status) {
-        DeliveryStatus.SENDING -> {
-            Icon(
-                imageVector = VectogramIcons.Recent,
-                contentDescription = null,
-                tint = tint.copy(alpha = 0.7f),
-                modifier = Modifier.size(clockSize),
-            )
-        }
-        DeliveryStatus.SENT -> {
-            Icon(
-                imageVector = VectogramIcons.Check,
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(singleSize),
-            )
-        }
-        DeliveryStatus.DELIVERED,
-        DeliveryStatus.READ,
-        -> {
-            Icon(
-                imageVector = VectogramIcons.DoubleCheck,
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(doubleSize),
-            )
-        }
-        DeliveryStatus.FAILED -> {
-            Icon(
-                imageVector = VectogramIcons.Info,
-                contentDescription = null,
-                tint = dangerTint,
-                modifier = Modifier.size(singleSize),
-            )
+
+    Box(
+        modifier = Modifier.size(width = boxW, height = boxH),
+        contentAlignment = Alignment.Center,
+    ) {
+        when (status) {
+            DeliveryStatus.SENDING -> {
+                Icon(
+                    imageVector = VectogramIcons.Recent,
+                    contentDescription = null,
+                    tint = tint.copy(alpha = 0.7f),
+                    modifier = Modifier.size(clockSize),
+                )
+            }
+            DeliveryStatus.SENT -> {
+                Icon(
+                    imageVector = VectogramIcons.Check,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(singleSize),
+                )
+            }
+            DeliveryStatus.DELIVERED,
+            DeliveryStatus.READ,
+            -> {
+                Icon(
+                    imageVector = VectogramIcons.DoubleCheck,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(doubleSize),
+                )
+            }
+            DeliveryStatus.FAILED -> {
+                Icon(
+                    imageVector = VectogramIcons.Info,
+                    contentDescription = null,
+                    tint = dangerTint,
+                    modifier = Modifier.size(singleSize),
+                )
+            }
         }
     }
 }

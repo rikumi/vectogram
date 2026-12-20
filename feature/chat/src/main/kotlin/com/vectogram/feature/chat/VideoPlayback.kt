@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -54,6 +55,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.vectogram.core.design.VectogramIcons
 import com.vectogram.core.design.VectogramTheme
 import com.vectogram.core.model.DeliveryStatus
@@ -219,7 +221,18 @@ fun SilentAutoPlayVideoBubble(
     deferPlayback: Boolean = false,
 ) {
     val colors = VectogramTheme.colors
+    val context = LocalContext.current
     val imageLoader = rememberAnimatedImageLoader()
+
+    // Once a visible silent video has mounted its player, keep it mounted across subsequent scrolls
+    // so already-rendered video stickers never flash or tear down until scrolled off-screen.
+    var hasMountedVideo by remember(localFilePath) { mutableStateOf(false) }
+    var hasRenderedFirstFrame by remember(localFilePath) { mutableStateOf(false) }
+    val fastScrollingNow = deferPlayback || LocalChatFastScrollingState.current.value
+    if (!localFilePath.isNullOrBlank() && !fastScrollingNow && !hasMountedVideo) {
+        hasMountedVideo = true
+    }
+    val shouldMountVideoSurface = !localFilePath.isNullOrBlank() && (hasMountedVideo || !fastScrollingNow)
 
     val rawW = inspectedInfo?.width?.takeIf { it > 0 } ?: video.width
     val rawH = inspectedInfo?.height?.takeIf { it > 0 } ?: video.height
@@ -236,10 +249,19 @@ fun SilentAutoPlayVideoBubble(
                 onLongClick = onLongPress,
             ),
     ) {
-        val shouldMountVideoSurface = !localFilePath.isNullOrBlank() && !deferPlayback
-        if (!shouldMountVideoSurface && !thumbnailUrl.isNullOrBlank()) {
+        // Keep thumbnail beneath TextureView until the first decoded video frame arrives
+        if ((!shouldMountVideoSurface || !hasRenderedFirstFrame) && !thumbnailUrl.isNullOrBlank()) {
+            val thumbRequest = remember(context, thumbnailUrl) {
+                ImageRequest.Builder(context)
+                    .data(thumbnailUrl)
+                    .memoryCacheKey(thumbnailUrl)
+                    .diskCacheKey(thumbnailUrl)
+                    .placeholderMemoryCacheKey(thumbnailUrl)
+                    .crossfade(false)
+                    .build()
+            }
             AsyncImage(
-                model = thumbnailUrl,
+                model = thumbRequest,
                 imageLoader = imageLoader,
                 contentDescription = video.body,
                 contentScale = ContentScale.Crop,
@@ -250,6 +272,9 @@ fun SilentAutoPlayVideoBubble(
         if (shouldMountVideoSurface) {
             LoopingMutedVideoSurface(
                 filePath = requireNotNull(localFilePath),
+                onFirstFrameRendered = {
+                    if (!hasRenderedFirstFrame) hasRenderedFirstFrame = true
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         } else if (localFilePath.isNullOrBlank() && downloadProgress is DownloadProgress.Downloading) {
@@ -302,6 +327,7 @@ fun SilentAutoPlayVideoBubble(
 @Composable
 private fun LoopingMutedVideoSurface(
     filePath: String,
+    onFirstFrameRendered: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var activePlayer by remember(filePath) { mutableStateOf<MediaPlayer?>(null) }
@@ -359,7 +385,9 @@ private fun LoopingMutedVideoSurface(
                         return true
                     }
 
-                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                        onFirstFrameRendered()
+                    }
                 }
             }
         },

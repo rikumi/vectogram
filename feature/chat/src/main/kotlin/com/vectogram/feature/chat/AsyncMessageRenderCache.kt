@@ -38,10 +38,13 @@ object AsyncMessageRenderCache {
 
     fun cacheKeyFor(message: TimelineMessage): String {
         val textKind = message.kind as? MessageKind.Text
-        val bodyHash = textKind?.body?.hashCode() ?: 0
-        val htmlHash = textKind?.formattedHtml?.hashCode() ?: 0
+        val body = textKind?.body.orEmpty()
+        val html = textKind?.formattedHtml.orEmpty()
         val hasReply = message.replyTo != null
-        return "${message.eventId}_${message.timestamp}_${hasReply}_${bodyHash}_${htmlHash}"
+        val minuteBucket = message.timestamp / 60_000L
+        // Content-addressed key so local echo -> server eventId transitions hit cache immediately
+        // without flashing a placeholder frame or shifting text width.
+        return "${minuteBucket}_${hasReply}_${body.length}_${body.hashCode()}_${html.length}_${html.hashCode()}"
     }
 
     fun peek(message: TimelineMessage): PreparedMessageRender? {

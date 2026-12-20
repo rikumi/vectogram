@@ -481,8 +481,8 @@ fun RichMessageWithInlineMeta(
                     text = fastPlain,
                     color = textColor,
                     style = TextStyle(
-                        fontSize = 15.5.sp,
-                        lineHeight = 19.sp,
+                        fontSize = 15.sp,
+                        lineHeight = 18.sp,
                         platformStyle = PlatformTextStyle(includeFontPadding = false),
                         lineHeightStyle = LineHeightStyle(
                             alignment = LineHeightStyle.Alignment.Center,
