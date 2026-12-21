@@ -16,7 +16,7 @@ class StickerEventCodecTest {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Test
-    fun encodeStickerEventJson_writesAllThreePackNamespacesAndReplyRelation() {
+    fun encodeStickerEventJson_writesNamespacedPackInfoAndStandardStickerFieldsOnly() {
         val sticker = StickerItem(
             id = "stk_42",
             body = "Happy Cat",
@@ -49,26 +49,21 @@ class StickerEventCodecTest {
         assertEquals("480", info["h"]?.jsonPrimitive?.content)
         assertEquals("image/webp", info["mimetype"]?.jsonPrimitive?.content)
 
-        // Verify all three sticker pack namespaces carry complete metadata
-        val namespaces = listOf(
-            StickerEventCodec.KEY_PACK,
-            StickerEventCodec.KEY_MAUTRIX_TELEGRAM,
-            StickerEventCodec.KEY_VECTOGRAM_PACK,
-        )
-        for (ns in namespaces) {
-            val packObj = obj[ns]?.jsonObject
-            assertNotNull("Expected namespace $ns to be present", packObj)
-            assertEquals("cute_cats_pack", packObj!!["short_name"]?.jsonPrimitive?.content)
-            assertEquals("Cute Cats", packObj["title"]?.jsonPrimitive?.content)
-            assertEquals(StickerPackRef.SOURCE_TELEGRAM, packObj["source"]?.jsonPrimitive?.content)
-            assertEquals("https://t.me/addstickers/cute_cats_pack", packObj["pack_url"]?.jsonPrimitive?.content)
-            assertEquals("😺", packObj["emoji"]?.jsonPrimitive?.content)
-            assertEquals("tg_file_unique_42", packObj["sticker_id"]?.jsonPrimitive?.content)
-        }
+        // Verify pack metadata is emitted under the properly namespaced extension key
+        val packObj = obj[StickerEventCodec.KEY_VECTOGRAM_PACK_INFO]?.jsonObject
+        assertNotNull("Expected dev.rikumi.vectogram.sticker_pack_info to be present", packObj)
+        assertEquals("cute_cats_pack", packObj!!["short_name"]?.jsonPrimitive?.content)
+        assertEquals("Cute Cats", packObj["title"]?.jsonPrimitive?.content)
+        assertEquals(StickerPackRef.SOURCE_TELEGRAM, packObj["source"]?.jsonPrimitive?.content)
+        assertEquals("https://t.me/addstickers/cute_cats_pack", packObj["pack_url"]?.jsonPrimitive?.content)
+        assertEquals("😺", packObj["emoji"]?.jsonPrimitive?.content)
+        assertEquals("tg_file_unique_42", packObj["sticker_id"]?.jsonPrimitive?.content)
 
-        // Verify mautrix-telegram alias
-        val tgObj = obj[StickerEventCodec.KEY_MAUTRIX_TELEGRAM]!!.jsonObject
-        assertEquals("cute_cats_pack", tgObj["sticker_set"]?.jsonPrimitive?.content)
+        // Ensure non-standard bare top-level fields are no longer emitted
+        assertNull(obj[StickerEventCodec.KEY_LEGACY_PACK])
+        assertNull(obj[StickerEventCodec.KEY_LEGACY_VECTOGRAM_PACK])
+        assertNull(obj[StickerEventCodec.KEY_MAUTRIX_TELEGRAM])
+        assertNull(obj["emoji"])
 
         // Verify reply relation
         val replyId = obj["m.relates_to"]!!.jsonObject["m.in_reply_to"]!!.jsonObject["event_id"]!!.jsonPrimitive.content

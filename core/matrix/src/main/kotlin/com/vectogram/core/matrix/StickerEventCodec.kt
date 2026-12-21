@@ -23,16 +23,22 @@ data class DecodedStickerMetadata(
 )
 
 /**
- * Codec for encoding and decoding Matrix `m.sticker` events with complete sticker pack metadata
- * across `pack`, `fi.mau.telegram`, and `com.vectogram.sticker_pack` namespaces, as well as
- * MSC2545 / `im.ponies.room_emotes` room image pack state events.
+ * Codec for encoding and decoding Matrix `m.sticker` events.
+ *
+ * Outgoing `m.sticker` payloads strictly emit standard Matrix top-level fields (`body`, `url`,
+ * `info`, and optional `m.relates_to`) together with the properly namespaced custom extension
+ * field `dev.rikumi.vectogram.sticker_pack_info`.
+ *
+ * Incoming decoding reads `dev.rikumi.vectogram.sticker_pack_info` first while staying backward
+ * compatible with legacy/third-party `com.vectogram.sticker_pack`, `pack`, and `fi.mau.telegram`.
  */
 object StickerEventCodec {
 
     const val EVENT_TYPE_STICKER = "m.sticker"
-    const val KEY_PACK = "pack"
+    const val KEY_VECTOGRAM_PACK_INFO = "dev.rikumi.vectogram.sticker_pack_info"
+    const val KEY_LEGACY_PACK = "pack"
     const val KEY_MAUTRIX_TELEGRAM = "fi.mau.telegram"
-    const val KEY_VECTOGRAM_PACK = "com.vectogram.sticker_pack"
+    const val KEY_LEGACY_VECTOGRAM_PACK = "com.vectogram.sticker_pack"
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -40,8 +46,8 @@ object StickerEventCodec {
     }
 
     /**
-     * Builds the JSON content object for a standard Matrix `m.sticker` event, embedding complete
-     * pack metadata in `pack`, `fi.mau.telegram`, and `com.vectogram.sticker_pack`.
+     * Builds the JSON content object for a standard Matrix `m.sticker` event, embedding pack
+     * metadata exclusively under the namespaced `dev.rikumi.vectogram.sticker_pack_info` key.
      */
     fun encodeStickerEventJson(
         sticker: StickerItem,
@@ -67,12 +73,9 @@ object StickerEventCodec {
 
         val body = sticker.body.ifBlank { emoji ?: "Sticker" }
 
-        fun buildPackMetaObject(includeTelegramAliases: Boolean): JsonObject = buildJsonObject {
+        val packInfoObj: JsonObject = buildJsonObject {
             if (shortName.isNotEmpty()) {
                 put("short_name", shortName)
-                if (includeTelegramAliases) {
-                    put("sticker_set", shortName)
-                }
             }
             if (title.isNotEmpty()) {
                 put("title", title)
@@ -97,12 +100,7 @@ object StickerEventCodec {
                 put("h", sticker.height.coerceAtLeast(1))
                 put("mimetype", sticker.mimeType.ifBlank { "image/webp" })
             }
-            if (!emoji.isNullOrBlank()) {
-                put("emoji", emoji)
-            }
-            put(KEY_PACK, buildPackMetaObject(includeTelegramAliases = false))
-            put(KEY_MAUTRIX_TELEGRAM, buildPackMetaObject(includeTelegramAliases = true))
-            put(KEY_VECTOGRAM_PACK, buildPackMetaObject(includeTelegramAliases = false))
+            put(KEY_VECTOGRAM_PACK_INFO, packInfoObj)
 
             if (!replyToEventId.isNullOrBlank()) {
                 putJsonObject("m.relates_to") {
@@ -134,11 +132,12 @@ object StickerEventCodec {
 
         val content = root["content"]?.asJsonObjectOrNull() ?: root
 
-        val vectogramObj = content[KEY_VECTOGRAM_PACK]?.asJsonObjectOrNull()
-        val packObj = content[KEY_PACK]?.asJsonObjectOrNull()
+        val vectogramInfoObj = content[KEY_VECTOGRAM_PACK_INFO]?.asJsonObjectOrNull()
+        val legacyVectogramObj = content[KEY_LEGACY_VECTOGRAM_PACK]?.asJsonObjectOrNull()
+        val packObj = content[KEY_LEGACY_PACK]?.asJsonObjectOrNull()
         val telegramObj = content[KEY_MAUTRIX_TELEGRAM]?.asJsonObjectOrNull()
 
-        val sources = listOfNotNull(vectogramObj, packObj, telegramObj)
+        val sources = listOfNotNull(vectogramInfoObj, legacyVectogramObj, packObj, telegramObj)
 
         val shortName = firstString(sources, "short_name", "sticker_set", "pack_name", "name", "id")
             ?: content["pack_short_name"]?.asStringOrNull()
