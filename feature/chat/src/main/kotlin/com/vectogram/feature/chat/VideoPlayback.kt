@@ -325,7 +325,7 @@ fun SilentAutoPlayVideoBubble(
  * and cleanly releases hardware codecs when scrolled off-screen.
  */
 @Composable
-private fun LoopingMutedVideoSurface(
+internal fun LoopingMutedVideoSurface(
     filePath: String,
     onFirstFrameRendered: () -> Unit = {},
     modifier: Modifier = Modifier,

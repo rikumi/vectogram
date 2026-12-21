@@ -24,11 +24,22 @@ import java.nio.charset.StandardCharsets
 class TelegramStickerDiscoveryService(
     private val okHttpClient: OkHttpClient,
     private val botTokenProvider: () -> String,
-    private val telegramWebBaseUrl: String = "https://t.me",
-    private val telegramApiBaseUrl: String = "https://api.telegram.org",
+    private val telegramWebBaseUrl: String = DEFAULT_TELEGRAM_WEB_BASE_URL,
+    private val telegramApiBaseUrl: String = DEFAULT_TELEGRAM_API_BASE_URL,
+    private val fstikApiBaseUrl: String? = if (telegramWebBaseUrl == DEFAULT_TELEGRAM_WEB_BASE_URL) {
+        DEFAULT_FSTIK_API_BASE_URL
+    } else {
+        null
+    },
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
+    }
+
+    private sealed interface FetchOutcome {
+        data class Pack(val pack: StickerPack) : FetchOutcome
+        data class UnsupportedTgs(val title: String?, val reason: String) : FetchOutcome
+        data class Failure(val reason: String) : FetchOutcome
     }
 
     /**
@@ -37,8 +48,10 @@ class TelegramStickerDiscoveryService(
      *
      * Strategy 1: If a Telegram Bot Token is configured, query `<apiBase>/bot<TOKEN>/getStickerSet`
      * and resolve each sticker file via `getFile`.
-     * Strategy 2: If no Bot Token is configured (or Bot API fails), fetch `<webBase>/addstickers/<shortName>`
-     * directly from Telegram's web server and parse HTML metadata & sticker preview URLs.
+     * Strategy 2: Query public Telegram sticker index (`api.fstik.app`) to retrieve full static (WebP)
+     * and video (WebM) sticker lists without requiring a bot token, and detect unsupported TGS packs.
+     * Strategy 3: Fetch `<webBase>/addstickers/<shortName>` HTML as a final fallback (never returns
+     * an empty pack with 0 stickers).
      */
     suspend fun discoverPackByNameOrUrl(input: String): StickerDiscoveryResult {
         val trimmed = input.trim()
@@ -49,36 +62,82 @@ class TelegramStickerDiscoveryService(
             )
 
         val token = botTokenProvider().trim()
-        var botFailureReason: String? = null
+        val failureReasons = mutableListOf<String>()
 
         if (token.isNotEmpty()) {
-            val botResult = discoverViaBotApi(shortName, token)
-            if (botResult.isSuccess) {
+            when (val botOutcome = discoverViaBotApi(shortName, token)) {
+                is FetchOutcome.Pack -> {
+                    return StickerDiscoveryResult.Found(
+                        pack = botOutcome.pack,
+                        fromTelegramServer = true,
+                    )
+                }
+
+                is FetchOutcome.UnsupportedTgs -> {
+                    return StickerDiscoveryResult.UnsupportedFormat(
+                        query = shortName,
+                        title = botOutcome.title,
+                        formatName = "TGS",
+                        reason = botOutcome.reason,
+                    )
+                }
+
+                is FetchOutcome.Failure -> {
+                    failureReasons += "Bot API: ${botOutcome.reason}"
+                }
+            }
+        }
+
+        val fstikBase = fstikApiBaseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+        if (fstikBase != null) {
+            when (val fstikOutcome = discoverViaFstikApi(shortName, fstikBase)) {
+                is FetchOutcome.Pack -> {
+                    return StickerDiscoveryResult.Found(
+                        pack = fstikOutcome.pack,
+                        fromTelegramServer = true,
+                    )
+                }
+
+                is FetchOutcome.UnsupportedTgs -> {
+                    return StickerDiscoveryResult.UnsupportedFormat(
+                        query = shortName,
+                        title = fstikOutcome.title,
+                        formatName = "TGS",
+                        reason = fstikOutcome.reason,
+                    )
+                }
+
+                is FetchOutcome.Failure -> {
+                    failureReasons += "Telegram Directory: ${fstikOutcome.reason}"
+                }
+            }
+        }
+
+        when (val webOutcome = discoverViaTelegramWeb(shortName)) {
+            is FetchOutcome.Pack -> {
                 return StickerDiscoveryResult.Found(
-                    pack = botResult.getOrThrow(),
+                    pack = webOutcome.pack,
                     fromTelegramServer = true,
                 )
             }
-            botFailureReason = botResult.exceptionOrNull()?.message
+
+            is FetchOutcome.UnsupportedTgs -> {
+                return StickerDiscoveryResult.UnsupportedFormat(
+                    query = shortName,
+                    title = webOutcome.title,
+                    formatName = "TGS",
+                    reason = webOutcome.reason,
+                )
+            }
+
+            is FetchOutcome.Failure -> {
+                failureReasons += "Web: ${webOutcome.reason}"
+            }
         }
 
-        val webResult = discoverViaTelegramWeb(shortName)
-        if (webResult.isSuccess) {
-            return StickerDiscoveryResult.Found(
-                pack = webResult.getOrThrow(),
-                fromTelegramServer = true,
-            )
-        }
-
-        val webReason = webResult.exceptionOrNull()?.message ?: "Sticker pack not found on Telegram"
-        val combinedReason = if (botFailureReason != null) {
-            "Bot API: $botFailureReason; Web: $webReason"
-        } else {
-            webReason
-        }
         return StickerDiscoveryResult.NotFound(
             query = shortName,
-            reason = combinedReason,
+            reason = failureReasons.joinToString("; ").ifBlank { "Sticker pack not found on Telegram" },
         )
     }
 
@@ -104,6 +163,10 @@ class TelegramStickerDiscoveryService(
                     return result.copy(pack = mergedPack)
                 }
 
+                is StickerDiscoveryResult.UnsupportedFormat -> {
+                    return result
+                }
+
                 is StickerDiscoveryResult.NotFound -> {
                     lastNotFound = result
                 }
@@ -123,17 +186,19 @@ class TelegramStickerDiscoveryService(
     private suspend fun discoverViaBotApi(
         shortName: String,
         token: String,
-    ): Result<StickerPack> = withContext(Dispatchers.IO) {
+    ): FetchOutcome = withContext(Dispatchers.IO) {
         try {
             val apiBase = telegramApiBaseUrl.trimEnd('/')
             val encodedName = URLEncoder.encode(shortName, StandardCharsets.UTF_8.name())
             val url = "$apiBase/bot$token/getStickerSet?name=$encodedName"
 
-            val body = executeGet(url).getOrElse { return@withContext Result.failure(it) }
+            val body = executeGet(url).getOrElse {
+                return@withContext FetchOutcome.Failure(it.message ?: "Request failed")
+            }
             val response = json.decodeFromString(BotApiStickerSetResponse.serializer(), body)
             if (!response.ok || response.result == null) {
-                return@withContext Result.failure(
-                    IllegalStateException(response.description ?: "Telegram Bot API getStickerSet failed"),
+                return@withContext FetchOutcome.Failure(
+                    response.description ?: "Telegram Bot API getStickerSet failed",
                 )
             }
 
@@ -142,29 +207,47 @@ class TelegramStickerDiscoveryService(
             val resolvedTitle = set.title.ifBlank { resolvedName }
             val canonicalPackUrl = StickerPackRef.telegramUrl(resolvedName)
 
+            if (set.stickers.isEmpty()) {
+                return@withContext FetchOutcome.Failure("Sticker set contains no stickers")
+            }
+
+            val supportedTgStickers = set.stickers.filterNot { it.isAnimated }
+            if (supportedTgStickers.isEmpty()) {
+                return@withContext FetchOutcome.UnsupportedTgs(
+                    title = resolvedTitle,
+                    reason = "TGS animated sticker packs are not supported",
+                )
+            }
+
             val semaphore = Semaphore(BOT_FILE_CONCURRENCY)
             val resolvedStickers = coroutineScope {
-                set.stickers.mapIndexed { index, tgSticker ->
+                supportedTgStickers.mapIndexed { index, tgSticker ->
                     async {
                         semaphore.withPermit {
                             val filePath = resolveBotFilePath(apiBase, token, tgSticker.fileId)
-                                ?: tgSticker.thumbnail?.fileId?.let { resolveBotFilePath(apiBase, token, it) }
-                            val fileUrl = filePath?.let { buildBotFileUrl(apiBase, token, it) }
-                            val emoji = tgSticker.emoji?.takeIf { it.isNotBlank() } ?: "🙂"
-                            val stickerId = tgSticker.fileUniqueId?.takeIf { it.isNotBlank() }
-                                ?: tgSticker.fileId.takeIf { it.isNotBlank() }
-                                ?: "${resolvedName}_${index + 1}"
+                            val thumbPath = tgSticker.thumbnail?.fileId?.let {
+                                resolveBotFilePath(apiBase, token, it)
+                            }
+                            val fileUrl = (filePath ?: thumbPath)?.let { buildBotFileUrl(apiBase, token, it) }
+                            val thumbUrl = thumbPath?.let { buildBotFileUrl(apiBase, token, it) }
                             val mimeType = detectMimeType(
                                 urlOrPath = filePath ?: fileUrl,
                                 isAnimated = tgSticker.isAnimated,
                                 isVideo = tgSticker.isVideo,
                             )
+                            if (mimeType == MIME_TGS) return@withPermit null
+
+                            val emoji = tgSticker.emoji?.takeIf { it.isNotBlank() } ?: "🙂"
+                            val stickerId = tgSticker.fileUniqueId?.takeIf { it.isNotBlank() }
+                                ?: tgSticker.fileId.takeIf { it.isNotBlank() }
+                                ?: "${resolvedName}_${index + 1}"
                             StickerItem(
                                 id = stickerId,
                                 body = emoji,
                                 emoji = emoji,
                                 mxcUrl = null,
                                 remoteUrl = fileUrl,
+                                thumbnailUrl = thumbUrl,
                                 width = tgSticker.width.takeIf { it > 0 } ?: 512,
                                 height = tgSticker.height.takeIf { it > 0 } ?: 512,
                                 mimeType = mimeType,
@@ -179,19 +262,22 @@ class TelegramStickerDiscoveryService(
                             )
                         }
                     }
-                }.awaitAll()
+                }.awaitAll().filterNotNull().filter { !it.remoteUrl.isNullOrBlank() }
+            }
+
+            if (resolvedStickers.isEmpty()) {
+                return@withContext FetchOutcome.UnsupportedTgs(
+                    title = resolvedTitle,
+                    reason = "TGS animated sticker packs are not supported",
+                )
             }
 
             val thumbnailFileUrl = set.thumbnail?.fileId
                 ?.let { resolveBotFilePath(apiBase, token, it) }
                 ?.let { buildBotFileUrl(apiBase, token, it) }
-                ?: resolvedStickers.firstOrNull { !it.remoteUrl.isNullOrBlank() }?.remoteUrl
+                ?: resolvedStickers.firstOrNull()?.let { it.thumbnailUrl ?: it.remoteUrl }
 
-            if (resolvedStickers.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("Sticker set contains no stickers"))
-            }
-
-            Result.success(
+            FetchOutcome.Pack(
                 StickerPack(
                     shortName = resolvedName,
                     title = resolvedTitle,
@@ -206,7 +292,123 @@ class TelegramStickerDiscoveryService(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            Result.failure(t)
+            FetchOutcome.Failure(t.message ?: "Bot API error")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Strategy 2: Public Telegram Sticker Index API (api.fstik.app)
+    // -------------------------------------------------------------------------
+
+    private suspend fun discoverViaFstikApi(
+        shortName: String,
+        fstikBase: String,
+    ): FetchOutcome = withContext(Dispatchers.IO) {
+        try {
+            val encodedName = URLEncoder.encode(shortName, StandardCharsets.UTF_8.name())
+            val url = "$fstikBase/getStickerSetByName?name=$encodedName"
+
+            val body = executeGet(url).getOrElse {
+                return@withContext FetchOutcome.Failure(it.message ?: "Request failed")
+            }
+            val response = json.decodeFromString(FstikStickerSetResponse.serializer(), body)
+            val set = response.result
+            if (!response.ok || set == null) {
+                return@withContext FetchOutcome.Failure("Sticker pack not found in Telegram directory")
+            }
+
+            val resolvedName = set.name.ifBlank { shortName }
+            val resolvedTitle = set.title.ifBlank { resolvedName }
+            val canonicalPackUrl = StickerPackRef.telegramUrl(resolvedName)
+
+            val packType = set.type.lowercase()
+            if (packType == "animated") {
+                return@withContext FetchOutcome.UnsupportedTgs(
+                    title = resolvedTitle,
+                    reason = "TGS animated sticker packs are not supported",
+                )
+            }
+
+            if (set.stickers.isEmpty()) {
+                return@withContext FetchOutcome.Failure("Sticker pack returned 0 stickers")
+            }
+
+            val supportedStickers = set.stickers.mapIndexedNotNull { index, item ->
+                val fmt = item.format.lowercase().ifBlank {
+                    when (packType) {
+                        "video" -> "video"
+                        "animated" -> "animated"
+                        else -> "static"
+                    }
+                }
+                if (fmt == "animated" || fmt == "tgs") return@mapIndexedNotNull null
+                val fileId = item.fileId.trim()
+                if (fileId.isEmpty()) return@mapIndexedNotNull null
+
+                val isVideo = fmt == "video"
+                val ext = if (isVideo) "webm" else "webp"
+                val mimeType = if (isVideo) "video/webm" else "image/webp"
+                val remoteUrl = "$fstikBase/file/$fileId/sticker.$ext"
+                val thumbUrl = item.thumb?.fileId?.trim()?.takeIf { it.isNotEmpty() }?.let { tid ->
+                    "$fstikBase/file/$tid/sticker.webp"
+                }
+                val emoji = item.emoji?.takeIf { it.isNotBlank() } ?: "🙂"
+                val stickerId = item.fileUniqueId?.takeIf { it.isNotBlank() }
+                    ?: "${resolvedName}_${index + 1}"
+
+                StickerItem(
+                    id = stickerId,
+                    body = emoji,
+                    emoji = emoji,
+                    mxcUrl = null,
+                    remoteUrl = remoteUrl,
+                    thumbnailUrl = thumbUrl,
+                    width = item.width.takeIf { it > 0 } ?: 512,
+                    height = item.height.takeIf { it > 0 } ?: 512,
+                    mimeType = mimeType,
+                    packRef = StickerPackRef(
+                        shortName = resolvedName,
+                        title = resolvedTitle,
+                        source = StickerPackRef.SOURCE_TELEGRAM,
+                        packUrl = canonicalPackUrl,
+                        stickerId = stickerId,
+                        emoji = emoji,
+                    ),
+                )
+            }
+
+            if (supportedStickers.isEmpty()) {
+                val hasAnimated = set.stickers.any {
+                    it.format.equals("animated", ignoreCase = true) ||
+                        it.format.equals("tgs", ignoreCase = true)
+                }
+                return@withContext if (hasAnimated) {
+                    FetchOutcome.UnsupportedTgs(
+                        title = resolvedTitle,
+                        reason = "TGS animated sticker packs are not supported",
+                    )
+                } else {
+                    FetchOutcome.Failure("No supported image or WebM stickers found")
+                }
+            }
+
+            val packThumb = supportedStickers.firstOrNull()?.let { it.thumbnailUrl ?: it.remoteUrl }
+            FetchOutcome.Pack(
+                StickerPack(
+                    shortName = resolvedName,
+                    title = resolvedTitle,
+                    thumbnailUrl = packThumb,
+                    source = StickerPackRef.SOURCE_TELEGRAM,
+                    packUrl = canonicalPackUrl,
+                    isSaved = false,
+                    stickers = supportedStickers,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            FetchOutcome.Failure(t.message ?: "Telegram directory error")
         }
     }
 
@@ -231,22 +433,24 @@ class TelegramStickerDiscoveryService(
     }
 
     // -------------------------------------------------------------------------
-    // Strategy 2: Telegram Official Web Server HTML scraping
+    // Strategy 3: Telegram Official Web Server HTML scraping
     // -------------------------------------------------------------------------
 
-    private suspend fun discoverViaTelegramWeb(shortName: String): Result<StickerPack> =
+    private suspend fun discoverViaTelegramWeb(shortName: String): FetchOutcome =
         withContext(Dispatchers.IO) {
             try {
                 val webBase = telegramWebBaseUrl.trimEnd('/')
                 val encodedName = URLEncoder.encode(shortName, StandardCharsets.UTF_8.name())
                 val url = "$webBase/addstickers/$encodedName"
 
-                val html = executeGet(url).getOrElse { return@withContext Result.failure(it) }
-                parseTelegramWebHtml(shortName = shortName, html = html, webBase = webBase)
+                val html = executeGet(url).getOrElse {
+                    return@withContext FetchOutcome.Failure(it.message ?: "Request failed")
+                }
+                parseTelegramWebHtmlOutcome(shortName = shortName, html = html, webBase = webBase)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                Result.failure(t)
+                FetchOutcome.Failure(t.message ?: "Web parse error")
             }
         }
 
@@ -255,6 +459,18 @@ class TelegramStickerDiscoveryService(
         html: String,
         webBase: String = telegramWebBaseUrl.trimEnd('/'),
     ): Result<StickerPack> {
+        return when (val outcome = parseTelegramWebHtmlOutcome(shortName, html, webBase)) {
+            is FetchOutcome.Pack -> Result.success(outcome.pack)
+            is FetchOutcome.UnsupportedTgs -> Result.failure(IllegalStateException(outcome.reason))
+            is FetchOutcome.Failure -> Result.failure(IllegalStateException(outcome.reason))
+        }
+    }
+
+    private fun parseTelegramWebHtmlOutcome(
+        shortName: String,
+        html: String,
+        webBase: String = telegramWebBaseUrl.trimEnd('/'),
+    ): FetchOutcome {
         val ogTitle = extractMetaContent(html, "og:title")
         val ogDescription = extractMetaContent(html, "og:description")
         val ogImage = extractMetaContent(html, "og:image")?.let { resolveUrl(it, webBase) }
@@ -268,28 +484,43 @@ class TelegramStickerDiscoveryService(
         val descriptionText = (pageDescription ?: ogDescription).orEmpty().lowercase()
         val explicitNotFound = NOT_FOUND_HINTS.any { descriptionText.contains(it) }
         if (explicitNotFound) {
-            return Result.failure(IllegalStateException("Telegram sticker set '$shortName' does not exist"))
+            return FetchOutcome.Failure("Telegram sticker set '$shortName' does not exist")
         }
 
         val cleanedOgTitle = ogTitle?.let { cleanTelegramTitle(it) }
         val resolvedTitle = pageTitle?.takeIf { it.isNotBlank() }
             ?: cleanedOgTitle?.takeIf { it.isNotBlank() }
 
-        // Collect all unique sticker image URLs with optional emoji/alt metadata
+        // Collect all unique sticker media URLs with optional emoji/alt metadata
         val uniqueCandidates = linkedMapOf<String, String?>()
+        var sawTgsMedia = false
         for (candidate in discoveredImages) {
+            if (detectMimeType(candidate.url) == MIME_TGS) {
+                sawTgsMedia = true
+                continue
+            }
             uniqueCandidates.putIfAbsent(candidate.url, candidate.emoji)
         }
         if (uniqueCandidates.isEmpty()) {
-            photoImage?.takeIf { !isGenericTelegramAsset(it) }?.let { uniqueCandidates.putIfAbsent(it, null) }
-            ogImage?.takeIf { !isGenericTelegramAsset(it) }?.let { uniqueCandidates.putIfAbsent(it, null) }
+            photoImage?.takeIf { !isGenericTelegramAsset(it) && detectMimeType(it) != MIME_TGS }
+                ?.let { uniqueCandidates.putIfAbsent(it, null) }
+            ogImage?.takeIf { !isGenericTelegramAsset(it) && detectMimeType(it) != MIME_TGS }
+                ?.let { uniqueCandidates.putIfAbsent(it, null) }
         }
 
-        val hasRealTitle = !resolvedTitle.isNullOrBlank()
-        val hasRealImages = uniqueCandidates.isNotEmpty()
-        if (!hasRealTitle && !hasRealImages) {
-            return Result.failure(
-                IllegalStateException("Telegram page did not contain a valid sticker set for '$shortName'"),
+        if (uniqueCandidates.isEmpty()) {
+            if (sawTgsMedia || html.contains(".tgs", ignoreCase = true)) {
+                return FetchOutcome.UnsupportedTgs(
+                    title = resolvedTitle,
+                    reason = "TGS animated sticker packs are not supported",
+                )
+            }
+            return FetchOutcome.Failure(
+                if (!resolvedTitle.isNullOrBlank()) {
+                    "Telegram web page for '$resolvedTitle' does not expose sticker files; configure a Bot Token in Settings or try another pack"
+                } else {
+                    "Telegram page did not contain any sticker files for '$shortName'"
+                },
             )
         }
 
@@ -322,7 +553,7 @@ class TelegramStickerDiscoveryService(
             )
         }
 
-        return Result.success(
+        return FetchOutcome.Pack(
             StickerPack(
                 shortName = shortName,
                 title = finalTitle,
@@ -763,7 +994,46 @@ class TelegramStickerDiscoveryService(
         val filePath: String? = null,
     )
 
+    @Serializable
+    private data class FstikStickerSetResponse(
+        val ok: Boolean = false,
+        val result: FstikStickerSet? = null,
+    )
+
+    @Serializable
+    private data class FstikStickerSet(
+        val name: String = "",
+        val title: String = "",
+        val type: String = "image",
+        val stickers: List<FstikSticker> = emptyList(),
+    )
+
+    @Serializable
+    private data class FstikSticker(
+        @SerialName("file_id")
+        val fileId: String = "",
+        @SerialName("file_unique_id")
+        val fileUniqueId: String? = null,
+        val emoji: String? = null,
+        val width: Int = 512,
+        val height: Int = 512,
+        val format: String = "",
+        val thumb: FstikThumb? = null,
+    )
+
+    @Serializable
+    private data class FstikThumb(
+        @SerialName("file_id")
+        val fileId: String = "",
+        val width: Int = 0,
+        val height: Int = 0,
+    )
+
     companion object {
+        private const val DEFAULT_TELEGRAM_WEB_BASE_URL = "https://t.me"
+        private const val DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org"
+        private const val DEFAULT_FSTIK_API_BASE_URL = "https://api.fstik.app"
+        private const val MIME_TGS = "application/x-tgsticker"
         private const val BOT_FILE_CONCURRENCY = 8
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"

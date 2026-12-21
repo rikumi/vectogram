@@ -182,6 +182,13 @@
     <string name="stickers_pack_from_telegram">From Telegram: %1$s</string>
     <string name="stickers_empty">No sticker packs saved yet. Tap + to import from Telegram or tap any received sticker.</string>
     <string name="stickers_manage_title">Sticker Packs</string>
+    <string name="stickers_save_action">Save Sticker</string>
+    <string name="stickers_saved_action">Saved (Tap to Remove)</string>
+    <string name="stickers_send_action">Send Sticker</string>
+    <string name="stickers_back_to_pack">Back to Pack</string>
+    <string name="stickers_unsupported_tgs_title">TGS Sticker Pack Not Supported</string>
+    <string name="stickers_unsupported_tgs_desc">Telegram TGS (Lottie) animated sticker packs are not supported. Only static image and WebM video stickers are supported.</string>
+    <string name="stickers_saved_notice">Sticker saved</string>
 
     <!-- Room & User Profile -->
     <string name="profile_room_title">Group Info</string>

@@ -633,12 +633,7 @@ private fun StickerPickerBody(
 
             savedPacks.forEachIndexed { idx, pack ->
                 val active = selectedTab == idx
-                val thumbModel = pack.thumbnailUrl
-                    ?: pack.stickers.firstOrNull()?.let { st ->
-                        st.localCachePath?.let { File(it) }
-                            ?: st.remoteUrl
-                            ?: resolveMxcUrl(st.mxcUrl)
-                    }
+                val coverSticker = pack.stickers.firstOrNull()
                 Box(
                     modifier = Modifier
                         .size(38.dp)
@@ -656,9 +651,19 @@ private fun StickerPickerBody(
                         .clickable { selectedTab = idx },
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (thumbModel != null) {
+                    if (coverSticker != null) {
+                        StickerMediaContent(
+                            sticker = coverSticker,
+                            resolveMxcUrl = resolveMxcUrl,
+                            playVideo = false,
+                            showVideoBadge = false,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(4.dp),
+                        )
+                    } else if (!pack.thumbnailUrl.isNullOrBlank()) {
                         AsyncImage(
-                            model = ImageRequest.Builder(context).data(thumbModel).crossfade(true).build(),
+                            model = ImageRequest.Builder(context).data(pack.thumbnailUrl).crossfade(false).build(),
                             imageLoader = imageLoader,
                             contentDescription = pack.title,
                             contentScale = ContentScale.Fit,
@@ -732,10 +737,6 @@ private fun StickerPickerBody(
                     items = currentStickers,
                     key = { "${it.packRef.shortName}_${it.id}" },
                 ) { sticker ->
-                    val source: Any? = sticker.localCachePath?.let { File(it) }
-                        ?: sticker.remoteUrl
-                        ?: resolveMxcUrl(sticker.mxcUrl)
-
                     Box(
                         modifier = Modifier
                             .aspectRatio(1f)
@@ -747,17 +748,12 @@ private fun StickerPickerBody(
                             .padding(4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (source != null) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context).data(source).crossfade(true).build(),
-                                imageLoader = imageLoader,
-                                contentDescription = sticker.body,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        } else {
-                            Text(text = sticker.emoji, fontSize = 36.sp)
-                        }
+                        StickerMediaContent(
+                            sticker = sticker,
+                            resolveMxcUrl = resolveMxcUrl,
+                            playVideo = false,
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     }
                 }
             }

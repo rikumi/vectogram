@@ -235,6 +235,8 @@ class DefaultStickerRepository internal constructor(
                 result.copy(pack = enrichDiscoveredPack(result.pack))
             }
 
+            is StickerDiscoveryResult.UnsupportedFormat -> result
+
             is StickerDiscoveryResult.NotFound -> {
                 val targetShortName = sticker.packRef.shortName.trim()
                 val localMatch = if (targetShortName.isNotEmpty()) {
@@ -262,6 +264,8 @@ class DefaultStickerRepository internal constructor(
             is StickerDiscoveryResult.Found -> {
                 result.copy(pack = enrichDiscoveredPack(result.pack))
             }
+
+            is StickerDiscoveryResult.UnsupportedFormat -> result
 
             is StickerDiscoveryResult.NotFound -> result
         }
@@ -792,7 +796,9 @@ class DefaultStickerRepository internal constructor(
                     emoji = candidate.emoji.ifBlank { existing.emoji },
                     mxcUrl = candidate.mxcUrl ?: existing.mxcUrl,
                     remoteUrl = candidate.remoteUrl ?: existing.remoteUrl,
+                    thumbnailUrl = candidate.thumbnailUrl ?: existing.thumbnailUrl,
                     localCachePath = candidate.localCachePath ?: existing.localCachePath,
+                    mimeType = candidate.mimeType.ifBlank { existing.mimeType },
                     packRef = existing.packRef.copy(
                         title = candidate.packRef.title ?: existing.packRef.title,
                         packUrl = candidate.packRef.packUrl ?: existing.packRef.packUrl,

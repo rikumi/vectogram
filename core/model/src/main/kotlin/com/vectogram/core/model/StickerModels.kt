@@ -27,12 +27,22 @@ data class StickerItem(
     val emoji: String = "🙂",
     val mxcUrl: String? = null,
     val remoteUrl: String? = null,
+    val thumbnailUrl: String? = null,
     val localCachePath: String? = null,
     val width: Int = 512,
     val height: Int = 512,
     val mimeType: String = "image/webp",
     val packRef: StickerPackRef,
-)
+) {
+    val isVideoWebm: Boolean
+        get() = mimeType.equals("video/webm", ignoreCase = true) ||
+            remoteUrl?.substringBefore('?')?.endsWith(".webm", ignoreCase = true) == true ||
+            localCachePath?.endsWith(".webm", ignoreCase = true) == true
+
+    val isAnimatedTgs: Boolean
+        get() = mimeType.equals("application/x-tgsticker", ignoreCase = true) ||
+            remoteUrl?.substringBefore('?')?.endsWith(".tgs", ignoreCase = true) == true
+}
 
 @Serializable
 data class StickerPack(
@@ -50,6 +60,13 @@ sealed interface StickerDiscoveryResult {
     data class Found(
         val pack: StickerPack,
         val fromTelegramServer: Boolean,
+    ) : StickerDiscoveryResult
+
+    data class UnsupportedFormat(
+        val query: String,
+        val title: String?,
+        val formatName: String = "TGS",
+        val reason: String,
     ) : StickerDiscoveryResult
 
     data class NotFound(

@@ -182,6 +182,13 @@
     <string name="stickers_pack_from_telegram">来自 Telegram：%1$s</string>
     <string name="stickers_empty">尚未保存贴纸包，点击 + 从 Telegram 导入，或在聊天中点击贴纸自动发现。</string>
     <string name="stickers_manage_title">贴纸包管理</string>
+    <string name="stickers_save_action">保存贴纸</string>
+    <string name="stickers_saved_action">已保存（点击移出）</string>
+    <string name="stickers_send_action">发送贴纸</string>
+    <string name="stickers_back_to_pack">返回贴纸包</string>
+    <string name="stickers_unsupported_tgs_title">不支持 TGS 贴纸包</string>
+    <string name="stickers_unsupported_tgs_desc">暂不支持 Telegram TGS（Lottie）动画贴纸包，目前支持静态图片和 WebM 视频贴纸。</string>
+    <string name="stickers_saved_notice">贴纸已保存</string>
 
     <!-- 群聊与成员资料页 -->
     <string name="profile_room_title">群聊资料</string>

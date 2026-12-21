@@ -218,6 +218,39 @@ fun StickerPacksManageScreen(
                                 )
                             }
                         }
+                        is StickerPackDiscoveryUiState.UnsupportedFormat -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.danger.copy(alpha = 0.10f))
+                                    .padding(14.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(DesignR.string.stickers_unsupported_tgs_title),
+                                    color = colors.danger,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                val label = discovery.title?.takeIf { it.isNotBlank() } ?: discovery.query
+                                if (label.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = label,
+                                        color = colors.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = stringResource(DesignR.string.stickers_unsupported_tgs_desc),
+                                    color = colors.textSecondary,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 18.sp,
+                                )
+                            }
+                        }
                         is StickerPackDiscoveryUiState.NotFound -> {
                             Column(
                                 modifier = Modifier
@@ -370,7 +403,7 @@ private fun DiscoveredStickerPackPreview(
         if (pack.stickers.isNotEmpty()) {
             Spacer(modifier = Modifier.height(12.dp))
             StickerPreviewGrid(
-                stickers = pack.stickers.take(12),
+                stickers = pack.stickers,
                 resolveModel = resolveModel,
             )
         }

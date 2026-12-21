@@ -182,6 +182,13 @@
     <string name="stickers_pack_from_telegram">來自 Telegram：%1$s</string>
     <string name="stickers_empty">尚未儲存貼圖包，點擊 + 從 Telegram 匯入，或在對話中點擊貼圖自動探索。</string>
     <string name="stickers_manage_title">貼圖包管理</string>
+    <string name="stickers_save_action">儲存貼圖</string>
+    <string name="stickers_saved_action">已儲存（點擊移出）</string>
+    <string name="stickers_send_action">傳送貼圖</string>
+    <string name="stickers_back_to_pack">返回貼圖包</string>
+    <string name="stickers_unsupported_tgs_title">不支援 TGS 貼圖包</string>
+    <string name="stickers_unsupported_tgs_desc">暫不支援 Telegram TGS（Lottie）動畫貼圖包，目前支援靜態圖片與 WebM 影片貼圖。</string>
+    <string name="stickers_saved_notice">貼圖已儲存</string>
 
     <!-- 群組與成員資料頁 -->
     <string name="profile_room_title">群組資料</string>

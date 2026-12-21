@@ -733,9 +733,20 @@ fun StickerBubbleContent(
     onTapSticker: () -> Unit,
     onLongPressSticker: () -> Unit,
     modifier: Modifier = Modifier,
+    cachedLocalPath: String? = null,
+    onAutoCacheWebmSticker: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val imageLoader = rememberAnimatedImageLoader()
+    val isWebmSticker = sticker.mimeType.equals("video/webm", ignoreCase = true) ||
+        resolvedUrl?.substringBefore('?')?.endsWith(".webm", ignoreCase = true) == true ||
+        sticker.body.endsWith(".webm", ignoreCase = true)
+
+    LaunchedEffect(isWebmSticker, sticker.mxcUrl, cachedLocalPath) {
+        if (isWebmSticker && cachedLocalPath.isNullOrBlank() && sticker.mxcUrl.startsWith("mxc://")) {
+            onAutoCacheWebmSticker?.invoke()
+        }
+    }
 
     Box(
         modifier = modifier
@@ -748,7 +759,22 @@ fun StickerBubbleContent(
             },
         contentAlignment = Alignment.Center,
     ) {
-        if (!resolvedUrl.isNullOrBlank()) {
+        if (isWebmSticker) {
+            val stickerItem = remember(sticker, resolvedUrl) {
+                sticker.toStickerItem().copy(
+                    remoteUrl = resolvedUrl,
+                    mimeType = "video/webm",
+                )
+            }
+            StickerMediaContent(
+                sticker = stickerItem,
+                resolveMxcUrl = { resolvedUrl },
+                playVideo = true,
+                cachedLocalPathOverride = cachedLocalPath,
+                showVideoBadge = false,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else if (!resolvedUrl.isNullOrBlank()) {
             val stickerRequest = remember(context, resolvedUrl) {
                 ImageRequest.Builder(context)
                     .data(resolvedUrl)

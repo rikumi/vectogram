@@ -44,6 +44,13 @@ sealed interface StickerDiscoveryUiState {
         val isSaved: Boolean,
     ) : StickerDiscoveryUiState
 
+    data class UnsupportedFormat(
+        val query: String,
+        val title: String?,
+        val formatName: String,
+        val reason: String,
+    ) : StickerDiscoveryUiState
+
     data class NotFound(
         val query: String,
         val reason: String,
@@ -62,6 +69,7 @@ data class ImageLightboxState(
 sealed interface ChatNotice {
     data object Copied : ChatNotice
     data object PackSaved : ChatNotice
+    data object StickerSaved : ChatNotice
     data class Error(val message: String) : ChatNotice
 }
 
@@ -76,6 +84,7 @@ data class ChatUiState(
     val highlightedEventId: String? = null,
     val activeContextMessage: TimelineMessage? = null,
     val lightboxImage: ImageLightboxState? = null,
+    val previewSticker: StickerItem? = null,
     val downloads: Map<String, DownloadProgress> = emptyMap(),
     val bottomPanel: ChatBottomPanel = ChatBottomPanel.NONE,
     val stickerDiscovery: StickerDiscoveryUiState = StickerDiscoveryUiState.Hidden,
@@ -798,21 +807,50 @@ class ChatViewModel(
         _uiState.update { it.copy(lightboxImage = null) }
     }
 
+    /**
+     * Tapping a sticker inside the chat timeline opens a single-sticker preview sheet
+     * (sticker preview on top, Save Sticker & optional View Pack buttons below).
+     */
     fun onStickerTapped(stickerKind: MessageKind.Sticker) {
         val stickerItem = stickerKind.toStickerItem()
-        val query = stickerItem.packRef.title?.takeIf { it.isNotBlank() }
-            ?: stickerItem.packRef.shortName
+        _uiState.update {
+            it.copy(
+                activeContextMessage = null,
+                previewSticker = stickerItem,
+            )
+        }
+        if (stickerItem.isVideoWebm && !stickerItem.mxcUrl.isNullOrBlank()) {
+            downloadMedia(
+                mxcUrl = stickerItem.mxcUrl!!,
+                suggestedFileName = "${stickerItem.id.ifBlank { "sticker" }}.webm",
+                mimeType = "video/webm",
+            )
+        }
+    }
+
+    fun dismissStickerPreview() {
+        _uiState.update { it.copy(previewSticker = null) }
+    }
+
+    fun openStickerPackFromSticker(sticker: StickerItem) {
+        val query = sticker.packRef.title?.takeIf { it.isNotBlank() }
+            ?: sticker.packRef.shortName
         discoveryJob?.cancel()
         _uiState.update {
             it.copy(
                 activeContextMessage = null,
+                previewSticker = null,
                 stickerDiscovery = StickerDiscoveryUiState.Loading(query = query),
             )
         }
         discoveryJob = viewModelScope.launch {
-            val result = stickerRepository.discoverStickerPackForSticker(stickerItem)
+            val result = stickerRepository.discoverStickerPackForSticker(sticker)
             applyDiscoveryResult(result)
         }
+    }
+
+    fun openStickerPackForMessageSticker(stickerKind: MessageKind.Sticker) {
+        openStickerPackFromSticker(stickerKind.toStickerItem())
     }
 
     fun discoverTelegramPackByInput(input: String) {
@@ -822,6 +860,7 @@ class ChatViewModel(
         _uiState.update {
             it.copy(
                 showStickerImportDialog = false,
+                previewSticker = null,
                 stickerDiscovery = StickerDiscoveryUiState.Loading(query = trimmed),
             )
         }
@@ -844,6 +883,17 @@ class ChatViewModel(
                             pack = result.pack,
                             fromTelegramServer = result.fromTelegramServer,
                             isSaved = isSaved,
+                        ),
+                    )
+                }
+
+                is StickerDiscoveryResult.UnsupportedFormat -> {
+                    state.copy(
+                        stickerDiscovery = StickerDiscoveryUiState.UnsupportedFormat(
+                            query = result.query,
+                            title = result.title,
+                            formatName = result.formatName,
+                            reason = result.reason,
                         ),
                     )
                 }
@@ -929,9 +979,18 @@ class ChatViewModel(
         _uiState.update { it.copy(activeContextMessage = null) }
         viewModelScope.launch {
             val result = stickerRepository.toggleFavoriteSticker(sticker)
-            result.exceptionOrNull()?.message?.let { err ->
-                _uiState.update { it.copy(notice = ChatNotice.Error(err)) }
-            }
+            result.fold(
+                onSuccess = { isNowSaved ->
+                    if (isNowSaved) {
+                        _uiState.update { it.copy(notice = ChatNotice.StickerSaved) }
+                    }
+                },
+                onFailure = { err ->
+                    err.message?.let { msg ->
+                        _uiState.update { it.copy(notice = ChatNotice.Error(msg)) }
+                    }
+                },
+            )
         }
     }
 

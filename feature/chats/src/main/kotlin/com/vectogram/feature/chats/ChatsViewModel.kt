@@ -93,6 +93,12 @@ sealed interface StickerPackDiscoveryUiState {
         val pack: StickerPack,
         val fromTelegramServer: Boolean,
     ) : StickerPackDiscoveryUiState
+    data class UnsupportedFormat(
+        val query: String,
+        val title: String?,
+        val formatName: String,
+        val reason: String,
+    ) : StickerPackDiscoveryUiState
     data class NotFound(
         val query: String,
         val reason: String,
@@ -573,6 +579,18 @@ class ChatsViewModel(
                         )
                     }
                 }
+                is StickerDiscoveryResult.UnsupportedFormat -> {
+                    localState.update {
+                        it.copy(
+                            stickerDiscovery = StickerPackDiscoveryUiState.UnsupportedFormat(
+                                query = result.query,
+                                title = result.title,
+                                formatName = result.formatName,
+                                reason = result.reason,
+                            ),
+                        )
+                    }
+                }
                 is StickerDiscoveryResult.NotFound -> {
                     localState.update {
                         it.copy(
@@ -662,6 +680,10 @@ class ChatsViewModel(
     }
 
     fun resolveStickerImageModel(sticker: StickerItem): String? {
+        if (sticker.isVideoWebm) {
+            if (!sticker.thumbnailUrl.isNullOrBlank()) return sticker.thumbnailUrl
+            return matrixRepository.resolveMxcUrl(sticker.mxcUrl, width = 256, height = 256)
+        }
         if (!sticker.localCachePath.isNullOrBlank()) return sticker.localCachePath
         if (!sticker.remoteUrl.isNullOrBlank()) return sticker.remoteUrl
         return matrixRepository.resolveMxcUrl(sticker.mxcUrl, width = 256, height = 256)

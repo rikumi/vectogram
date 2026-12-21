@@ -285,6 +285,15 @@ class ChatViewModelTest {
         )
         advanceUntilIdle()
 
+        // Tapping a sticker opens single-sticker preview first
+        val preview = vm.uiState.value.previewSticker
+        assertEquals("mxc://matrix.org/duck1", preview?.mxcUrl)
+
+        // Viewing the owning pack transitions from preview to 4-column pack discovery sheet
+        vm.openStickerPackFromSticker(requireNotNull(preview))
+        advanceUntilIdle()
+
+        assertNull(vm.uiState.value.previewSticker)
         val loaded = vm.uiState.value.stickerDiscovery as StickerDiscoveryUiState.Loaded
         assertEquals("TelegramDucks", loaded.pack.shortName)
         assertTrue(loaded.fromTelegramServer)
@@ -303,6 +312,26 @@ class ChatViewModelTest {
         val afterRemove = vm.uiState.value.stickerDiscovery as StickerDiscoveryUiState.Loaded
         assertFalse(afterRemove.isSaved)
         assertTrue(vm.uiState.value.savedStickerPacks.isEmpty())
+    }
+
+    @Test
+    fun `discoverTelegramPackByInput transitions to UnsupportedFormat for TGS packs`() = runTest(testDispatcher) {
+        fakeStickers.nextDiscoveryResult = StickerDiscoveryResult.UnsupportedFormat(
+            query = "HotCherry",
+            title = "Hot Cherry",
+            formatName = "TGS",
+            reason = "TGS animated sticker packs are not supported",
+        )
+        val vm = createViewModel()
+        advanceUntilIdle()
+
+        vm.discoverTelegramPackByInput("HotCherry")
+        advanceUntilIdle()
+
+        val state = vm.uiState.value.stickerDiscovery as StickerDiscoveryUiState.UnsupportedFormat
+        assertEquals("HotCherry", state.query)
+        assertEquals("Hot Cherry", state.title)
+        assertEquals("TGS", state.formatName)
     }
 
     @Test

@@ -153,12 +153,14 @@ fun ChatScreen(
 
     val copiedMessage = stringResource(DesignR.string.chat_copied)
     val packSavedMessage = stringResource(DesignR.string.stickers_pack_saved)
+    val stickerSavedMessage = stringResource(DesignR.string.stickers_saved_notice)
 
     LaunchedEffect(uiState.notice) {
         val notice = uiState.notice ?: return@LaunchedEffect
         val text = when (notice) {
             ChatNotice.Copied -> copiedMessage
             ChatNotice.PackSaved -> packSavedMessage
+            ChatNotice.StickerSaved -> stickerSavedMessage
             is ChatNotice.Error -> notice.message
         }
         snackbarHostState.showSnackbar(text)
@@ -272,6 +274,7 @@ fun ChatScreen(
     val colors = VectogramTheme.colors
     val swipeBackEnabled = uiState.activeContextMessage == null &&
         uiState.lightboxImage == null &&
+        uiState.previewSticker == null &&
         activeVideoPlayer == null &&
         !showAttachSheet &&
         !uiState.showStickerImportDialog &&
@@ -606,7 +609,7 @@ fun ChatScreen(
                     {
                         activeContextBounds = null
                         activeContextListItem = null
-                        chatViewModel.onStickerTapped(kind)
+                        chatViewModel.openStickerPackForMessageSticker(kind)
                     }
                 },
                 onSaveAttachmentViaSaf = savableAttachment?.let { saveAction ->
@@ -706,6 +709,28 @@ fun ChatScreen(
             SafAttachmentBottomSheet(
                 safController = safController,
                 onDismiss = { showAttachSheet = false },
+            )
+        }
+
+        // Single Sticker Preview Modal Sheet (tap sticker in chat -> preview on top, Save below)
+        val previewSticker = uiState.previewSticker
+        if (previewSticker != null) {
+            val isSavedFav = uiState.favoriteStickers.any { fav ->
+                fav.id == previewSticker.id ||
+                    (!fav.mxcUrl.isNullOrBlank() && fav.mxcUrl == previewSticker.mxcUrl) ||
+                    (!fav.remoteUrl.isNullOrBlank() && fav.remoteUrl == previewSticker.remoteUrl)
+            }
+            val cachedWebmPath = previewSticker.mxcUrl?.let { mxc ->
+                (uiState.downloads[mxc] as? DownloadProgress.Downloaded)?.localFilePath
+            } ?: previewSticker.localCachePath
+            SingleStickerPreviewSheet(
+                sticker = previewSticker,
+                isSavedFavorite = isSavedFav,
+                cachedLocalPath = cachedWebmPath,
+                resolveMxcUrl = { mxc -> chatViewModel.resolveMxcUrl(mxc) },
+                onDismiss = chatViewModel::dismissStickerPreview,
+                onToggleSaveSticker = chatViewModel::toggleFavoriteSticker,
+                onViewStickerPack = chatViewModel::openStickerPackFromSticker,
             )
         }
 
@@ -1295,6 +1320,7 @@ private fun MessageBubbleRow(
                         }
                     }
 
+                    val cachedStickerPath = (downloads[messageKind.mxcUrl] as? DownloadProgress.Downloaded)?.localFilePath
                     StickerBubbleContent(
                         sticker = messageKind,
                         resolvedUrl = messageKind.resolvedUrl ?: resolveMxcUrl(messageKind.mxcUrl),
@@ -1304,6 +1330,18 @@ private fun MessageBubbleRow(
                         status = message.status,
                         onTapSticker = { onStickerTap(messageKind) },
                         onLongPressSticker = onMessageLongClick,
+                        cachedLocalPath = cachedStickerPath,
+                        onAutoCacheWebmSticker = {
+                            onAutoCacheVideo(
+                                MessageKind.Video(
+                                    body = messageKind.body.ifBlank { "sticker.webm" },
+                                    mxcUrl = messageKind.mxcUrl,
+                                    mimeType = "video/webm",
+                                    width = messageKind.width,
+                                    height = messageKind.height,
+                                ),
+                            )
+                        },
                     )
                 }
             } else if (renderAsSilentVideoSticker) {

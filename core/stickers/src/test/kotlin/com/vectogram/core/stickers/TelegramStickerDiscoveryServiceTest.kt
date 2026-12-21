@@ -309,4 +309,155 @@ class TelegramStickerDiscoveryServiceTest {
         val notFound = result as StickerDiscoveryResult.NotFound
         assertTrue(notFound.reason.contains("clue", ignoreCase = true))
     }
+
+    @Test
+    fun `fstik directory discovers static image and webm video stickers and rejects TGS animated packs`() = runTest {
+        val fstikServer = MockWebServer()
+        fstikServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when {
+                    request.path == "/getStickerSetByName?name=Animals" -> MockResponse().setBody(
+                        """
+                        {
+                          "ok": true,
+                          "result": {
+                            "name": "Animals",
+                            "title": "Just zoo it!",
+                            "type": "image",
+                            "stickers": [
+                              {
+                                "file_id": "FID_DOG",
+                                "file_unique_id": "UID_DOG",
+                                "emoji": "🐶",
+                                "width": 467,
+                                "height": 512,
+                                "format": "static",
+                                "thumb": {"file_id": "TID_DOG", "width": 117, "height": 128}
+                              }
+                            ]
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+
+                    request.path == "/getStickerSetByName?name=VideoCats" -> MockResponse().setBody(
+                        """
+                        {
+                          "ok": true,
+                          "result": {
+                            "name": "VideoCats",
+                            "title": "Video Cats",
+                            "type": "video",
+                            "stickers": [
+                              {
+                                "file_id": "FID_VCAT",
+                                "file_unique_id": "UID_VCAT",
+                                "emoji": "🐱",
+                                "width": 512,
+                                "height": 384,
+                                "format": "video",
+                                "thumb": {"file_id": "TID_VCAT", "width": 320, "height": 240}
+                              }
+                            ]
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+
+                    request.path == "/getStickerSetByName?name=HotCherry" -> MockResponse().setBody(
+                        """
+                        {
+                          "ok": true,
+                          "result": {
+                            "name": "HotCherry",
+                            "title": "Hot Cherry",
+                            "type": "animated",
+                            "stickers": [
+                              {
+                                "file_id": "FID_TGS",
+                                "file_unique_id": "UID_TGS",
+                                "emoji": "🍒",
+                                "width": 512,
+                                "height": 512,
+                                "format": "animated"
+                              }
+                            ]
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        fstikServer.start()
+        try {
+            val fstikBase = fstikServer.url("").toString().trimEnd('/')
+            val service = TelegramStickerDiscoveryService(
+                okHttpClient = okHttpClient,
+                botTokenProvider = { "" },
+                telegramWebBaseUrl = webServer.url("").toString().trimEnd('/'),
+                telegramApiBaseUrl = apiServer.url("").toString().trimEnd('/'),
+                fstikApiBaseUrl = fstikBase,
+            )
+
+            // 1. Static image pack
+            val staticRes = service.discoverPackByNameOrUrl("https://t.me/addstickers/Animals")
+            assertTrue(staticRes is StickerDiscoveryResult.Found)
+            val staticPack = (staticRes as StickerDiscoveryResult.Found).pack
+            assertEquals("Just zoo it!", staticPack.title)
+            assertEquals(1, staticPack.stickers.size)
+            assertEquals("image/webp", staticPack.stickers[0].mimeType)
+            assertEquals("$fstikBase/file/FID_DOG/sticker.webp", staticPack.stickers[0].remoteUrl)
+
+            // 2. WebM video pack
+            val videoRes = service.discoverPackByNameOrUrl("VideoCats")
+            assertTrue(videoRes is StickerDiscoveryResult.Found)
+            val videoPack = (videoRes as StickerDiscoveryResult.Found).pack
+            assertEquals("Video Cats", videoPack.title)
+            assertEquals(1, videoPack.stickers.size)
+            assertEquals("video/webm", videoPack.stickers[0].mimeType)
+            assertTrue(videoPack.stickers[0].isVideoWebm)
+            assertEquals("$fstikBase/file/FID_VCAT/sticker.webm", videoPack.stickers[0].remoteUrl)
+            assertEquals("$fstikBase/file/TID_VCAT/sticker.webp", videoPack.stickers[0].thumbnailUrl)
+
+            // 3. TGS animated pack -> UnsupportedFormat
+            val tgsRes = service.discoverPackByNameOrUrl("HotCherry")
+            assertTrue(tgsRes is StickerDiscoveryResult.UnsupportedFormat)
+            val unsupported = tgsRes as StickerDiscoveryResult.UnsupportedFormat
+            assertEquals("Hot Cherry", unsupported.title)
+            assertEquals("TGS", unsupported.formatName)
+        } finally {
+            fstikServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `web fallback never returns an empty sticker pack when t me page only contains title and generic logo`() = runTest {
+        val emptyHtml = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta property="og:title" content="Add sticker set Just zoo it! on Telegram">
+                <meta property="og:image" content="https://telegram.org/img/t_logo_2x.png">
+            </head>
+            <body>
+                <div class="tgme_page_description">A Telegram user has created the Just zoo it! sticker set.</div>
+            </body>
+            </html>
+        """.trimIndent()
+        webServer.enqueue(MockResponse().setBody(emptyHtml))
+
+        val service = TelegramStickerDiscoveryService(
+            okHttpClient = okHttpClient,
+            botTokenProvider = { "" },
+            telegramWebBaseUrl = webServer.url("").toString().trimEnd('/'),
+            telegramApiBaseUrl = apiServer.url("").toString().trimEnd('/'),
+            fstikApiBaseUrl = null,
+        )
+
+        val result = service.discoverPackByNameOrUrl("Animals")
+        assertTrue(result is StickerDiscoveryResult.NotFound)
+    }
 }
