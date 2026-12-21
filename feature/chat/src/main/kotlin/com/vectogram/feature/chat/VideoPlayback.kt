@@ -240,6 +240,26 @@ fun SilentAutoPlayVideoBubble(
         computeStickerFixedMaxSideSize(width = rawW, height = rawH, fixedMaxSideDp = 176f)
     }
 
+    val isWebmCandidate = video.mimeType.equals("video/webm", ignoreCase = true) ||
+        localFilePath?.endsWith(".webm", ignoreCase = true) == true ||
+        video.body.endsWith(".webm", ignoreCase = true)
+    var webmHasAlpha by remember(localFilePath, isWebmCandidate) {
+        mutableStateOf(
+            if (!isWebmCandidate) {
+                false
+            } else {
+                WebmEbmlParser.peekHasAlpha(localFilePath)
+            },
+        )
+    }
+    LaunchedEffect(localFilePath, isWebmCandidate) {
+        if (isWebmCandidate && !localFilePath.isNullOrBlank() && webmHasAlpha == null) {
+            webmHasAlpha = withContext(Dispatchers.IO) {
+                WebmEbmlParser.hasAlphaChannel(File(localFilePath))
+            }
+        }
+    }
+
     Box(
         modifier = modifier
             .size(width = widthDp.dp, height = heightDp.dp)
@@ -270,13 +290,30 @@ fun SilentAutoPlayVideoBubble(
         }
 
         if (shouldMountVideoSurface) {
-            LoopingMutedVideoSurface(
-                filePath = requireNotNull(localFilePath),
-                onFirstFrameRendered = {
-                    if (!hasRenderedFirstFrame) hasRenderedFirstFrame = true
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
+            when (webmHasAlpha) {
+                true -> {
+                    WebmAlphaAnimatedView(
+                        filePath = requireNotNull(localFilePath),
+                        maxSidePx = 320,
+                        onFirstFrameRendered = {
+                            if (!hasRenderedFirstFrame) hasRenderedFirstFrame = true
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                false -> {
+                    LoopingMutedVideoSurface(
+                        filePath = requireNotNull(localFilePath),
+                        onFirstFrameRendered = {
+                            if (!hasRenderedFirstFrame) hasRenderedFirstFrame = true
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                null -> Unit
+            }
         } else if (localFilePath.isNullOrBlank() && downloadProgress is DownloadProgress.Downloading) {
             Box(
                 modifier = Modifier.fillMaxSize(),

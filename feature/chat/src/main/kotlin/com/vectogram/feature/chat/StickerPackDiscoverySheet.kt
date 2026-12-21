@@ -135,6 +135,14 @@ internal object WebmStickerCache {
 
     suspend fun extractFirstFrame(filePath: String): Bitmap? = withContext(Dispatchers.IO) {
         frameCache.get(filePath)?.let { return@withContext it }
+        // Prefer alpha-aware VP8/VP9 decode so transparent WebM stickers never get a black background
+        val alphaBmp = runCatching {
+            WebmAlphaDecoder.decodeFirstFrame(filePath, maxSidePx = 224)
+        }.getOrNull()
+        if (alphaBmp != null) {
+            frameCache.put(filePath, alphaBmp)
+            return@withContext alphaBmp
+        }
         runCatching {
             val retriever = MediaMetadataRetriever()
             try {
@@ -225,6 +233,9 @@ fun StickerMediaContent(
     var firstFrameBitmap by remember(resolvedLocalWebm) {
         mutableStateOf(resolvedLocalWebm?.let { WebmStickerCache.peekFrame(it) })
     }
+    var webmHasAlpha by remember(resolvedLocalWebm) {
+        mutableStateOf(resolvedLocalWebm?.let { WebmEbmlParser.peekHasAlpha(it) })
+    }
     var hasRenderedVideoFrame by remember(resolvedLocalWebm) { mutableStateOf(false) }
 
     val publicRemoteWebmUrl = sticker.remoteUrl?.takeIf {
@@ -241,8 +252,15 @@ fun StickerMediaContent(
                 resolvedLocalWebm = path
             }
         }
-        if (path != null && firstFrameBitmap == null) {
-            firstFrameBitmap = WebmStickerCache.extractFirstFrame(path)
+        if (path != null) {
+            if (webmHasAlpha == null) {
+                webmHasAlpha = withContext(Dispatchers.IO) {
+                    WebmEbmlParser.hasAlphaChannel(File(path))
+                }
+            }
+            if (firstFrameBitmap == null) {
+                firstFrameBitmap = WebmStickerCache.extractFirstFrame(path)
+            }
         }
     }
 
@@ -290,13 +308,30 @@ fun StickerMediaContent(
         }
 
         if (playVideo && !resolvedLocalWebm.isNullOrBlank()) {
-            LoopingMutedVideoSurface(
-                filePath = resolvedLocalWebm!!,
-                onFirstFrameRendered = {
-                    if (!hasRenderedVideoFrame) hasRenderedVideoFrame = true
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
+            when (webmHasAlpha) {
+                true -> {
+                    WebmAlphaAnimatedView(
+                        filePath = resolvedLocalWebm!!,
+                        maxSidePx = 320,
+                        onFirstFrameRendered = {
+                            if (!hasRenderedVideoFrame) hasRenderedVideoFrame = true
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                false -> {
+                    LoopingMutedVideoSurface(
+                        filePath = resolvedLocalWebm!!,
+                        onFirstFrameRendered = {
+                            if (!hasRenderedVideoFrame) hasRenderedVideoFrame = true
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                null -> Unit // Wait for <1ms EBML alpha header probe so we never flash an opaque black frame
+            }
         }
 
         if (showVideoBadge) {
