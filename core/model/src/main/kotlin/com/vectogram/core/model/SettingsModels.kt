@@ -28,6 +28,7 @@ data class UserPreferences(
     val sendByEnter: Boolean = false,
     val bubbleCornerRadiusDp: Int = 16,
     val renderBridgeUserSuffix: Boolean = true,
+    val reactionEmojiCounts: Map<String, Int> = emptyMap(),
 )
 
 interface PreferencesRepository {
@@ -40,4 +41,5 @@ interface PreferencesRepository {
     suspend fun setSendByEnter(enabled: Boolean)
     suspend fun setBubbleCornerRadiusDp(radiusDp: Int) {}
     suspend fun setRenderBridgeUserSuffix(enabled: Boolean) {}
+    suspend fun recordReactionEmojiUsed(emoji: String) {}
 }

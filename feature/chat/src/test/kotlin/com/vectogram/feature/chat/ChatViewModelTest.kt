@@ -140,12 +140,29 @@ class ChatViewModelTest {
 
     @Test
     fun `toggleReaction and triggerHighlight update state as expected`() = runTest(testDispatcher) {
+        val target = TimelineMessage(
+            eventId = "$9",
+            roomId = "!chat:matrix.org",
+            senderId = "@alice:matrix.org",
+            senderName = "Alice",
+            isMine = false,
+            timestamp = 1_700_000_002_000L,
+            kind = MessageKind.Text("Hello"),
+        )
+        fakeMatrix.timelineFlow.value = listOf(target)
         val vm = createViewModel()
         advanceUntilIdle()
 
+        // Adding reaction increments usage count
         vm.toggleReaction("$9", "🔥")
         advanceUntilIdle()
         assertEquals(listOf("$9" to "🔥"), fakeMatrix.toggledReactions)
+        assertEquals(1, fakePrefs.preferences.value.reactionEmojiCounts["🔥"])
+
+        // Removing existing reaction does not increment usage count
+        vm.toggleReaction("$9", "🔥")
+        advanceUntilIdle()
+        assertEquals(1, fakePrefs.preferences.value.reactionEmojiCounts["🔥"])
 
         vm.triggerHighlight("$9")
         assertEquals("$9", vm.uiState.value.highlightedEventId)
@@ -509,5 +526,10 @@ class ChatViewModelTest {
         override suspend fun setPreferSafPicker(enabled: Boolean) = Unit
         override suspend fun setAutoDownloadImages(enabled: Boolean) = Unit
         override suspend fun setSendByEnter(enabled: Boolean) = Unit
+        override suspend fun recordReactionEmojiUsed(emoji: String) {
+            val current = preferences.value.reactionEmojiCounts.toMutableMap()
+            current[emoji] = (current[emoji] ?: 0) + 1
+            preferences.value = preferences.value.copy(reactionEmojiCounts = current)
+        }
     }
 }

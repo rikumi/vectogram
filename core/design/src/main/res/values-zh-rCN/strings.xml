@@ -220,4 +220,8 @@
     <string name="settings_bridge_suffix">渲染桥接用户后缀</string>
     <string name="settings_bridge_suffix_desc">移除用户名末尾的 (Telegram)、(Discord)、(Twitter) 并在右侧显示对应圆形图标</string>
     <string name="chat_scroll_to_bottom">回到底部</string>
+    <string name="reaction_section_recommended">建议使用</string>
+    <string name="reaction_section_all">所有表情</string>
+    <string name="reaction_more_emojis">更多表情</string>
+    <string name="reaction_custom_emoji_hint">输入任意表情…</string>
 </resources>

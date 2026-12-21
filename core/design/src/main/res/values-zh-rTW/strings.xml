@@ -220,4 +220,8 @@
     <string name="settings_bridge_suffix">渲染橋接使用者後綴</string>
     <string name="settings_bridge_suffix_desc">移除名稱末尾的 (Telegram)、(Discord)、(Twitter) 並在右側顯示對應圓形圖示</string>
     <string name="chat_scroll_to_bottom">回到最底</string>
+    <string name="reaction_section_recommended">建議使用</string>
+    <string name="reaction_section_all">所有表情</string>
+    <string name="reaction_more_emojis">更多表情</string>
+    <string name="reaction_custom_emoji_hint">輸入任意表情…</string>
 </resources>

@@ -573,6 +573,7 @@ fun ChatScreen(
                 message = activeContext,
                 anchorBoundsInRoot = activeContextBounds,
                 isStickerFavorited = isFavorited,
+                reactionEmojiCounts = uiState.preferences.reactionEmojiCounts,
                 onDismiss = dismissContextOverlay,
                 onSelectReaction = { emoji ->
                     chatViewModel.toggleReaction(activeContext.eventId, emoji)

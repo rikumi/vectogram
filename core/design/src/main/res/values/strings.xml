@@ -220,4 +220,8 @@
     <string name="settings_bridge_suffix">Render bridged user suffix</string>
     <string name="settings_bridge_suffix_desc">Strip trailing (Telegram), (Discord), or (Twitter) and show a circular app icon</string>
     <string name="chat_scroll_to_bottom">Scroll to bottom</string>
+    <string name="reaction_section_recommended">Suggested</string>
+    <string name="reaction_section_all">All Emojis</string>
+    <string name="reaction_more_emojis">More emojis</string>
+    <string name="reaction_custom_emoji_hint">Type any emoji…</string>
 </resources>

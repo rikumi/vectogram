@@ -592,17 +592,22 @@ class ChatViewModel(
     }
 
     fun toggleReaction(eventId: String, emoji: String) {
+        val cleanedEmoji = emoji.trim()
+        if (cleanedEmoji.isEmpty()) return
         _uiState.update { it.copy(activeContextMessage = null) }
         // Compute desired optimistic toggle state immediately
         val currentMsg = _uiState.value.messages.firstOrNull { it.eventId == eventId }
-        val currentlySentByMe = currentMsg?.reactions?.any { it.key == emoji && it.isSentByMe } == true
+        val currentlySentByMe = currentMsg?.reactions?.any { it.key == cleanedEmoji && it.isSentByMe } == true
         val desiredSentByMe = !currentlySentByMe
-        val key = eventId to emoji
+        val key = eventId to cleanedEmoji
         optimisticReactions[key] = desiredSentByMe
         publishMergedTimeline()
 
         viewModelScope.launch {
-            val result = matrixRepository.toggleReaction(roomId, eventId, emoji)
+            if (desiredSentByMe) {
+                runCatching { preferencesRepository.recordReactionEmojiUsed(cleanedEmoji) }
+            }
+            val result = matrixRepository.toggleReaction(roomId, eventId, cleanedEmoji)
             if (result.isFailure) {
                 optimisticReactions.remove(key)
                 publishMergedTimeline()

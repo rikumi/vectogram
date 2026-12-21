@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.IOException
 
 class DataStorePreferencesRepository private constructor(
@@ -104,6 +106,32 @@ class DataStorePreferencesRepository private constructor(
         }
     }
 
+    override suspend fun recordReactionEmojiUsed(emoji: String) {
+        val cleaned = emoji.trim()
+        if (cleaned.isEmpty()) return
+        dataStore.edit { prefs ->
+            val current = decodeReactionCounts(prefs[KEY_REACTION_EMOJI_COUNTS]).toMutableMap()
+            current[cleaned] = (current[cleaned] ?: 0) + 1
+            val trimmed = if (current.size > MAX_TRACKED_REACTION_EMOJIS) {
+                current.entries
+                    .sortedByDescending { it.value }
+                    .take(MAX_TRACKED_REACTION_EMOJIS)
+                    .associate { it.key to it.value }
+            } else {
+                current
+            }
+            prefs[KEY_REACTION_EMOJI_COUNTS] = json.encodeToString(trimmed)
+        }
+    }
+
+    private fun decodeReactionCounts(raw: String?): Map<String, Int> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            json.decodeFromString<Map<String, Int>>(raw)
+                .filter { (k, v) -> k.isNotBlank() && v > 0 }
+        }.getOrDefault(emptyMap())
+    }
+
     private fun Preferences.toUserPreferences(): UserPreferences {
         val themeMode = this[KEY_THEME_MODE]
             ?.let { raw -> runCatching { AppThemeMode.valueOf(raw) }.getOrNull() }
@@ -122,11 +150,14 @@ class DataStorePreferencesRepository private constructor(
             sendByEnter = this[KEY_SEND_BY_ENTER] ?: false,
             bubbleCornerRadiusDp = (this[KEY_BUBBLE_CORNER_RADIUS_DP] ?: 16).coerceIn(2, 24),
             renderBridgeUserSuffix = this[KEY_RENDER_BRIDGE_USER_SUFFIX] ?: true,
+            reactionEmojiCounts = decodeReactionCounts(this[KEY_REACTION_EMOJI_COUNTS]),
         )
     }
 
     companion object {
         private const val STORE_NAME = "vectogram_preferences"
+        private const val MAX_TRACKED_REACTION_EMOJIS = 64
+        private val json = Json { ignoreUnknownKeys = true }
 
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_LANGUAGE = stringPreferencesKey("language")
@@ -136,6 +167,7 @@ class DataStorePreferencesRepository private constructor(
         private val KEY_SEND_BY_ENTER = booleanPreferencesKey("send_by_enter")
         private val KEY_BUBBLE_CORNER_RADIUS_DP = intPreferencesKey("bubble_corner_radius_dp")
         private val KEY_RENDER_BRIDGE_USER_SUFFIX = booleanPreferencesKey("render_bridge_user_suffix")
+        private val KEY_REACTION_EMOJI_COUNTS = stringPreferencesKey("reaction_emoji_counts")
 
         @Volatile
         private var cachedDataStore: DataStore<Preferences>? = null
