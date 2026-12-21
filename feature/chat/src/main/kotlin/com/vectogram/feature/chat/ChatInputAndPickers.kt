@@ -1,6 +1,9 @@
 package com.vectogram.feature.chat
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -23,9 +26,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -56,20 +58,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.vectogram.core.design.LocalRenderBridgeUserSuffix
@@ -156,6 +165,10 @@ fun ChatComposerArea(
     replyingTo: TimelineMessage?,
     editingMessage: TimelineMessage?,
     bottomPanel: ChatBottomPanel,
+    trayLayout: ComposerTrayLayout,
+    navBottomPx: Int,
+    imeBottomPx: Int,
+    inputFocusRequester: FocusRequester,
     sendByEnter: Boolean,
     isSending: Boolean,
     savedStickerPacks: List<StickerPack>,
@@ -178,13 +191,45 @@ fun ChatComposerArea(
     modifier: Modifier = Modifier,
 ) {
     val colors = VectogramTheme.colors
+    val density = LocalDensity.current
+
+    // Keep track of last non-NONE panel tab so collapsing animation stays filled while sliding down.
+    var lastRenderedTab by remember { mutableStateOf(ChatBottomPanel.EMOJI) }
+    if (bottomPanel != ChatBottomPanel.NONE) {
+        lastRenderedTab = bottomPanel
+    }
+
+    // Immediate frame-locked height when IME is driving or during keyboard<->panel handoff;
+    // smooth 190ms slide only when independently opening/closing the panel with no keyboard.
+    val trayHeightAnim = remember { Animatable(trayLayout.targetTrayHeightPx.toFloat()) }
+    LaunchedEffect(trayLayout.targetTrayHeightPx, trayLayout.shouldAnimateHeightChange) {
+        val target = trayLayout.targetTrayHeightPx.toFloat()
+        if (!trayLayout.shouldAnimateHeightChange) {
+            trayHeightAnim.snapTo(target)
+        } else if (abs(trayHeightAnim.value - target) > 0.5f) {
+            trayHeightAnim.animateTo(
+                targetValue = target,
+                animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+            )
+        }
+    }
+
+    val displayedTrayHeightPx = if (!trayLayout.shouldAnimateHeightChange) {
+        trayLayout.targetTrayHeightPx
+    } else {
+        trayHeightAnim.value.roundToInt().coerceAtLeast(navBottomPx)
+    }
+    val displayedTrayHeightDp = with(density) { displayedTrayHeightPx.toDp() }
+    val panelTotalHeightDp = with(density) { trayLayout.panelTotalHeightPx.toDp() }
+    val navBottomDp = with(density) { navBottomPx.toDp() }
+
+    val renderPanelInsideTray = trayLayout.showPanelContent ||
+        (imeBottomPx <= navBottomPx && displayedTrayHeightPx > navBottomPx + 2)
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(colors.inputBarBackground)
-            .navigationBarsPadding()
-            .imePadding(),
+            .background(colors.inputBarBackground),
     ) {
         HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
 
@@ -227,10 +272,10 @@ fun ChatComposerArea(
                 modifier = Modifier.size(42.dp),
             ) {
                 Icon(
-                    imageVector = when (bottomPanel) {
-                        ChatBottomPanel.STICKERS -> VectogramIcons.StickerFold
-                        ChatBottomPanel.EMOJI -> VectogramIcons.Emoji
-                        ChatBottomPanel.NONE -> VectogramIcons.Emoji
+                    imageVector = if (bottomPanel != ChatBottomPanel.NONE) {
+                        VectogramIcons.Keyboard
+                    } else {
+                        VectogramIcons.Emoji
                     },
                     contentDescription = stringResource(DesignR.string.picker_tab_emoji),
                     tint = if (bottomPanel != ChatBottomPanel.NONE) colors.primaryAccent else colors.textSecondary,
@@ -246,6 +291,8 @@ fun ChatComposerArea(
                     }
                 }
             }
+
+            var wasInputFocused by remember { mutableStateOf(false) }
 
             Box(
                 modifier = Modifier
@@ -266,10 +313,13 @@ fun ChatComposerArea(
                     interactionSource = textFieldInteractionSource,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .focusRequester(inputFocusRequester)
                         .onFocusChanged { focusState ->
-                            if (focusState.isFocused) {
+                            val nowFocused = focusState.isFocused
+                            if (nowFocused && !wasInputFocused) {
                                 onInputActivated()
                             }
+                            wasInputFocused = nowFocused
                         },
                     textStyle = TextStyle(
                         color = colors.textPrimary,
@@ -329,29 +379,40 @@ fun ChatComposerArea(
             }
         }
 
-        // Bottom Emoji & Sticker Picker Panel
-        AnimatedVisibility(
-            visible = bottomPanel != ChatBottomPanel.NONE,
-            enter = expandVertically(),
-            exit = shrinkVertically(),
+        // Shared bottom tray anchored directly to screen bottom (occupied by IME, panel, or nav bar).
+        // Because IME and emoji/sticker panel share this exact slot height, switching between them
+        // keeps the composer bar stationary while the system keyboard slides over/off the panel.
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(displayedTrayHeightDp)
+                .background(
+                    if (renderPanelInsideTray) colors.stickerPanelBackground else colors.inputBarBackground,
+                )
+                .clipToBounds(),
+            contentAlignment = Alignment.TopCenter,
         ) {
-            EmojiAndStickerPanel(
-                activeTab = if (bottomPanel == ChatBottomPanel.STICKERS) {
-                    ChatBottomPanel.STICKERS
-                } else {
-                    ChatBottomPanel.EMOJI
-                },
-                savedPacks = savedStickerPacks,
-                favoriteStickers = favoriteStickers,
-                recentStickers = recentStickers,
-                recentEmojis = recentEmojis,
-                resolveMxcUrl = resolveMxcUrl,
-                onSelectTab = onSelectBottomPanelTab,
-                onEmojiSelected = onEmojiSelected,
-                onStickerSelected = onStickerSelected,
-                onStickerLongPress = onStickerLongPress,
-                onOpenImportStickerPack = onOpenImportStickerPack,
-            )
+            if (renderPanelInsideTray) {
+                EmojiAndStickerPanel(
+                    activeTab = if (lastRenderedTab == ChatBottomPanel.STICKERS) {
+                        ChatBottomPanel.STICKERS
+                    } else {
+                        ChatBottomPanel.EMOJI
+                    },
+                    panelTotalHeight = panelTotalHeightDp,
+                    bottomInset = navBottomDp,
+                    savedPacks = savedStickerPacks,
+                    favoriteStickers = favoriteStickers,
+                    recentStickers = recentStickers,
+                    recentEmojis = recentEmojis,
+                    resolveMxcUrl = resolveMxcUrl,
+                    onSelectTab = onSelectBottomPanelTab,
+                    onEmojiSelected = onEmojiSelected,
+                    onStickerSelected = onStickerSelected,
+                    onStickerLongPress = onStickerLongPress,
+                    onOpenImportStickerPack = onOpenImportStickerPack,
+                )
+            }
         }
     }
 }
@@ -439,6 +500,8 @@ fun previewTextForMessage(message: TimelineMessage): String = when (val kind = m
 @Composable
 private fun EmojiAndStickerPanel(
     activeTab: ChatBottomPanel,
+    panelTotalHeight: Dp,
+    bottomInset: Dp,
     savedPacks: List<StickerPack>,
     favoriteStickers: List<StickerItem>,
     recentStickers: List<StickerItem>,
@@ -455,7 +518,7 @@ private fun EmojiAndStickerPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(292.dp)
+            .requiredHeight(panelTotalHeight)
             .background(colors.stickerPanelBackground),
     ) {
         HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
@@ -484,6 +547,7 @@ private fun EmojiAndStickerPanel(
         if (activeTab == ChatBottomPanel.EMOJI) {
             EmojiPickerBody(
                 recentEmojis = recentEmojis,
+                bottomInset = bottomInset,
                 onEmojiSelected = onEmojiSelected,
             )
         } else {
@@ -491,6 +555,7 @@ private fun EmojiAndStickerPanel(
                 savedPacks = savedPacks,
                 favoriteStickers = favoriteStickers,
                 recentStickers = recentStickers,
+                bottomInset = bottomInset,
                 resolveMxcUrl = resolveMxcUrl,
                 onStickerSelected = onStickerSelected,
                 onStickerLongPress = onStickerLongPress,
@@ -527,6 +592,7 @@ private fun PickerTabPill(
 @Composable
 private fun EmojiPickerBody(
     recentEmojis: List<String>,
+    bottomInset: Dp,
     onEmojiSelected: (String) -> Unit,
 ) {
     val colors = VectogramTheme.colors
@@ -570,7 +636,7 @@ private fun EmojiPickerBody(
         // 8-column Emoji grid
         LazyVerticalGrid(
             columns = GridCells.Fixed(8),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp + bottomInset),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier.fillMaxSize(),
@@ -602,6 +668,7 @@ private fun StickerPickerBody(
     savedPacks: List<StickerPack>,
     favoriteStickers: List<StickerItem>,
     recentStickers: List<StickerItem>,
+    bottomInset: Dp,
     resolveMxcUrl: (String?) -> String?,
     onStickerSelected: (StickerItem) -> Unit,
     onStickerLongPress: (StickerItem) -> Unit,
@@ -717,7 +784,7 @@ private fun StickerPickerBody(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 24.dp),
+                    .padding(start = 24.dp, end = 24.dp, bottom = bottomInset),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -749,7 +816,7 @@ private fun StickerPickerBody(
             // 4-column sticker grid
             LazyVerticalGrid(
                 columns = GridCells.Fixed(4),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp + bottomInset),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize(),

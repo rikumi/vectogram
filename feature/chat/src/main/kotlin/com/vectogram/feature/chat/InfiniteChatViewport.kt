@@ -139,6 +139,8 @@ class RelativeScrollEngine(
     private var userHasScrolledManually: Boolean = false
     private var appliedInitialReadEventId: String? = null
     private var pendingInitialReadAlignKey: String? = null
+    private var lastHandledScrollToLatestSignal: Long = 0L
+    private var pendingScrollToLatest: Boolean = false
 
     /**
      * Monotonic state version bumped on explicit scroll/jump/re-anchor actions to invalidate layout.
@@ -147,13 +149,36 @@ class RelativeScrollEngine(
         private set
 
     /**
-     * Synchronizes dataset, viewport height, and initial read positioning directly (safe to invoke
-     * both inside MeasureScope and from unit tests — never writes Compose snapshot state).
+     * Returns true when [syncInLayout] has not yet processed the given dataset / read marker /
+     * outgoing scroll signal, so a fallback effect can trigger layout without redundant passes.
+     */
+    fun needsSync(
+        newChronologicalItems: List<ChatListItem>,
+        initialReadEventId: String? = null,
+        scrollToLatestSignal: Long = 0L,
+    ): Boolean {
+        if (newChronologicalItems !== chronologicalItems) return true
+        if (scrollToLatestSignal > lastHandledScrollToLatestSignal) return true
+        if (!userHasScrolledManually &&
+            !initialReadEventId.isNullOrBlank() &&
+            appliedInitialReadEventId != initialReadEventId &&
+            indexByKey.containsKey("msg_$initialReadEventId")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Synchronizes dataset, viewport height, outgoing scroll signals, and initial read positioning
+     * directly (safe to invoke both inside MeasureScope and from unit tests — never writes Compose
+     * snapshot state).
      */
     fun syncInLayout(
         newChronologicalItems: List<ChatListItem>,
         viewportHeightPx: Int,
         initialReadEventId: String? = null,
+        scrollToLatestSignal: Long = 0L,
     ) {
         val previousHeight = lastViewportHeightPx
         if (viewportHeightPx > 0) {
@@ -161,13 +186,30 @@ class RelativeScrollEngine(
         }
         val effectiveViewport = if (viewportHeightPx > 0) viewportHeightPx else lastViewportHeightPx
 
+        val hasNewScrollSignal = scrollToLatestSignal > lastHandledScrollToLatestSignal
+        if (hasNewScrollSignal) {
+            lastHandledScrollToLatestSignal = scrollToLatestSignal
+            userHasScrolledManually = true
+            pendingInitialReadAlignKey = null
+            pendingScrollToLatest = true
+        }
+
+        var anchoredForEffectiveViewport = false
+
         val datasetChanged = newChronologicalItems !== chronologicalItems ||
             newChronologicalItems.size != chronologicalItems.size ||
             newChronologicalItems.lastOrNull()?.stableKey != chronologicalItems.lastOrNull()?.stableKey ||
             newChronologicalItems.firstOrNull()?.stableKey != chronologicalItems.firstOrNull()?.stableKey
         if (datasetChanged) {
-            val previousLatestKey = chronologicalItems.lastOrNull()?.stableKey
-            val wasEmpty = chronologicalItems.isEmpty()
+            val previousItems = chronologicalItems
+            val previousLatestItem = previousItems.lastOrNull()
+            val previousLatestKey = previousLatestItem?.stableKey
+            val previousLatestHeight = previousLatestKey?.let { measuredHeights[it] }
+            val wasEmpty = previousItems.isEmpty()
+            val previousAnchorKey = anchorKey
+            val previousAnchorIndex = previousAnchorKey?.let { indexByKey[it] }
+            val wasAnchoredAtLatest = previousAnchorKey != null && previousAnchorKey == previousLatestKey
+            val previousWasNearLatest = isNearLatest
 
             chronologicalItems = newChronologicalItems
             indexByKey.clear()
@@ -191,17 +233,68 @@ class RelativeScrollEngine(
             val currentAnchor = anchorKey
             val newLatestItem = newChronologicalItems.last()
             val newLatestKey = newLatestItem.stableKey
-            val isNewOwnMessage = (newLatestItem as? ChatListItem.MessageItem)?.message?.isMine == true
+            val isNewLatestTail = previousLatestKey != null && previousLatestKey != newLatestKey
+            val isNewOwnMessage = isNewLatestTail &&
+                (newLatestItem as? ChatListItem.MessageItem)?.message?.isMine == true
+
+            // When an optimistic outgoing message is replaced by its SDK local echo or server event
+            // (same kind at the tail), inherit its measured height so the swap causes 0px jitter.
+            if (previousLatestKey != null &&
+                previousLatestKey != newLatestKey &&
+                !indexByKey.containsKey(previousLatestKey) &&
+                previousLatestHeight != null &&
+                !measuredHeights.containsKey(newLatestKey) &&
+                areSameVisualKind(previousLatestItem, newLatestItem)
+            ) {
+                measuredHeights[newLatestKey] = previousLatestHeight
+            }
 
             when {
-                wasEmpty || currentAnchor == null || !indexByKey.containsKey(currentAnchor) -> {
+                pendingScrollToLatest && effectiveViewport > 0 -> {
+                    pendingScrollToLatest = false
+                    anchorToLatestInternal(effectiveViewport)
+                    anchoredForEffectiveViewport = true
+                }
+
+                wasEmpty || currentAnchor == null -> {
                     positionInitially(effectiveViewport, initialReadEventId)
+                    anchoredForEffectiveViewport = effectiveViewport > 0
+                }
+
+                !indexByKey.containsKey(currentAnchor) -> {
+                    // Existing anchor disappeared (e.g., optimistic tempId replaced by real eventId,
+                    // or a message was removed). Never jump back to initialReadEventId once already
+                    // anchored with a real viewport.
+                    if (!hasAnchoredWithRealViewport) {
+                        positionInitially(effectiveViewport, initialReadEventId)
+                        anchoredForEffectiveViewport = effectiveViewport > 0
+                    } else if (effectiveViewport > 0 && (previousWasNearLatest || wasAnchoredAtLatest || isNewOwnMessage)) {
+                        anchorToLatestInternal(effectiveViewport)
+                        anchoredForEffectiveViewport = true
+                    } else {
+                        val fallbackKey = findNearestSurvivingKey(previousItems, previousAnchorIndex)
+                        if (fallbackKey != null) {
+                            anchorKey = fallbackKey
+                            if (effectiveViewport > 0) {
+                                clampBoundsIfOverscrolled(effectiveViewport)
+                                reanchorToBottomVisibleMessage(effectiveViewport)
+                                updateNearLatestFlag(effectiveViewport)
+                            }
+                        } else if (effectiveViewport > 0) {
+                            anchorToLatestInternal(effectiveViewport)
+                            anchoredForEffectiveViewport = true
+                        }
+                    }
                 }
 
                 previousLatestKey != null && previousLatestKey != newLatestKey && effectiveViewport > 0 &&
-                    (isNearLatest || isNewOwnMessage) -> {
-                    // User was near the bottom (or sent a new message themselves) -> keep latest visible at bottom
+                    (previousWasNearLatest || isNewOwnMessage) -> {
+                    if (isNewOwnMessage) {
+                        userHasScrolledManually = true
+                        pendingInitialReadAlignKey = null
+                    }
                     anchorToLatestInternal(effectiveViewport)
+                    anchoredForEffectiveViewport = true
                 }
 
                 else -> {
@@ -215,6 +308,14 @@ class RelativeScrollEngine(
         }
 
         if (chronologicalItems.isEmpty() || effectiveViewport <= 0) return
+
+        // Fulfill an explicit scroll-to-latest request even if the dataset reference did not change
+        // (e.g. attachment send starting upload, or viewport height becoming ready right after send).
+        if (pendingScrollToLatest) {
+            pendingScrollToLatest = false
+            anchorToLatestInternal(effectiveViewport)
+            return
+        }
 
         // Handle deferred initial viewport measurement
         if (!hasAnchoredWithRealViewport || anchorKey == null || !indexByKey.containsKey(anchorKey)) {
@@ -236,8 +337,9 @@ class RelativeScrollEngine(
             }
         }
 
-        // Handle viewport resize (e.g. IME open / close) by preserving bottom-edge anchor
-        if (previousHeight > 0 && previousHeight != effectiveViewport) {
+        // Handle viewport resize (e.g. IME open / close or composer height change) by preserving
+        // bottom-edge anchor — skipped when we already anchored directly to effectiveViewport above.
+        if (!anchoredForEffectiveViewport && previousHeight > 0 && previousHeight != effectiveViewport) {
             val deltaH = effectiveViewport - previousHeight
             anchorBottomPx += deltaH
             clampBoundsIfOverscrolled(effectiveViewport)
@@ -253,8 +355,14 @@ class RelativeScrollEngine(
         newChronologicalItems: List<ChatListItem>,
         viewportHeightPx: Int = lastViewportHeightPx,
         initialReadEventId: String? = null,
+        scrollToLatestSignal: Long = lastHandledScrollToLatestSignal,
     ) {
-        syncInLayout(newChronologicalItems, viewportHeightPx, initialReadEventId)
+        syncInLayout(
+            newChronologicalItems = newChronologicalItems,
+            viewportHeightPx = viewportHeightPx,
+            initialReadEventId = initialReadEventId,
+            scrollToLatestSignal = scrollToLatestSignal,
+        )
         bumpVersion()
     }
 
@@ -279,7 +387,9 @@ class RelativeScrollEngine(
 
     fun anchorToLatest(viewportHeightPx: Int = lastViewportHeightPx) {
         if (chronologicalItems.isEmpty()) return
+        userHasScrolledManually = true
         pendingInitialReadAlignKey = null
+        pendingScrollToLatest = false
         if (viewportHeightPx <= 0) {
             anchorKey = pickPreferredBottomMessageKey() ?: chronologicalItems.last().stableKey
             hasAnchoredWithRealViewport = false
@@ -300,6 +410,7 @@ class RelativeScrollEngine(
         val effectiveViewport = if (viewportHeightPx > 0) viewportHeightPx else 1000
         userHasScrolledManually = true
         pendingInitialReadAlignKey = null
+        pendingScrollToLatest = false
         val targetItem = chronologicalItems[targetIdx]
         val targetTop = (effectiveViewport * 0.35f).coerceAtLeast(topPaddingPx.toFloat())
         anchorKey = targetKey
@@ -324,6 +435,7 @@ class RelativeScrollEngine(
 
         userHasScrolledManually = true
         pendingInitialReadAlignKey = null
+        pendingScrollToLatest = false
 
         val anchorIdx = resolveAnchorIndex() ?: return 0f
         val (firstTop, lastBottom) = computeExtentsRelativeToViewport(anchorIdx, anchorBottomPx)
@@ -563,6 +675,26 @@ class RelativeScrollEngine(
         updateNearLatestFlag(viewportHeightPx)
     }
 
+    private fun areSameVisualKind(a: ChatListItem?, b: ChatListItem?): Boolean {
+        if (a !is ChatListItem.MessageItem || b !is ChatListItem.MessageItem) return false
+        return a.message.kind::class == b.message.kind::class
+    }
+
+    private fun findNearestSurvivingKey(
+        previousItems: List<ChatListItem>,
+        previousAnchorIndex: Int?,
+    ): String? {
+        if (previousAnchorIndex == null || previousItems.isEmpty()) return null
+        val maxDistance = maxOf(previousAnchorIndex, previousItems.lastIndex - previousAnchorIndex)
+        for (offset in 1..maxDistance) {
+            val after = previousItems.getOrNull(previousAnchorIndex + offset)?.stableKey
+            if (after != null && indexByKey.containsKey(after)) return after
+            val before = previousItems.getOrNull(previousAnchorIndex - offset)?.stableKey
+            if (before != null && indexByKey.containsKey(before)) return before
+        }
+        return null
+    }
+
     private fun pickPreferredBottomMessageKey(): String? {
         for (i in chronologicalItems.lastIndex downTo 0) {
             val item = chronologicalItems[i]
@@ -697,6 +829,7 @@ fun InfiniteChatViewport(
     onLoadOlder: () -> Unit,
     modifier: Modifier = Modifier,
     initialReadEventId: String? = null,
+    scrollToLatestSignal: Long = 0L,
     onVisibleBottomMessageChanged: (TimelineMessage) -> Unit = {},
     horizontalPadding: Dp = 8.dp,
     itemContent: @Composable (item: ChatListItem) -> Unit,
@@ -717,19 +850,29 @@ fun InfiniteChatViewport(
         }
     }
 
-    // Ensure any dataset or initial-read change bumps layoutVersion so SubcomposeLayout always
-    // re-measures and immediately renders newly arriving real-time messages.
-    LaunchedEffect(chronologicalItems, initialReadEventId) {
-        engine.syncItems(
-            newChronologicalItems = chronologicalItems,
-            initialReadEventId = initialReadEventId,
-        )
+    // Fallback sync only if SubcomposeLayout did not already observe this dataset/signal change
+    // on the same frame — avoids a redundant second layout pass after every sent message.
+    LaunchedEffect(chronologicalItems, initialReadEventId, scrollToLatestSignal) {
+        if (engine.needsSync(chronologicalItems, initialReadEventId, scrollToLatestSignal)) {
+            engine.syncItems(
+                newChronologicalItems = chronologicalItems,
+                initialReadEventId = initialReadEventId,
+                scrollToLatestSignal = scrollToLatestSignal,
+            )
+        }
     }
 
     // Safely run background prefetching, top-edge pagination, scroll-to-bottom visibility,
     // and read-receipt advancement outside MeasureScope.
     val currentVersion = engine.layoutVersion
-    LaunchedEffect(currentVersion, chronologicalItems, initialReadEventId, hasMoreHistory, isLoadingOlder) {
+    LaunchedEffect(
+        currentVersion,
+        chronologicalItems,
+        initialReadEventId,
+        scrollToLatestSignal,
+        hasMoreHistory,
+        isLoadingOlder,
+    ) {
         val vpHeight = engine.lastViewportHeightPx
         showScrollToBottom = chronologicalItems.isNotEmpty() &&
             engine.computeDistanceFromLatestPx(vpHeight) > 48f
@@ -782,12 +925,13 @@ fun InfiniteChatViewport(
             val maxW = constraints.maxWidth
             val maxH = constraints.maxHeight
 
-            // Synchronize items, viewport height, and initial read-position framing synchronously
-            // on the very same frame (zero-frame delay, zero jump on upward pagination).
+            // Synchronize items, outgoing scroll signal, viewport height, and initial read-position
+            // framing synchronously on the very same frame (zero-frame delay, zero bottom flash).
             engine.syncInLayout(
                 newChronologicalItems = chronologicalItems,
                 viewportHeightPx = maxH,
                 initialReadEventId = initialReadEventId,
+                scrollToLatestSignal = scrollToLatestSignal,
             )
 
             val itemConstraints = Constraints(

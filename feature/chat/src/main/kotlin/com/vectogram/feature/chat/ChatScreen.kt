@@ -3,6 +3,7 @@ package com.vectogram.feature.chat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -25,6 +27,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -46,7 +50,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -64,6 +71,7 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -92,6 +100,7 @@ import com.vectogram.core.model.ReplyPreview
 import com.vectogram.core.model.RoomSummary
 import com.vectogram.core.model.StickerRepository
 import com.vectogram.core.model.TimelineMessage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -107,6 +116,7 @@ private val TelegramSenderNamePalette = listOf(
     Color(0xFFD969B0),
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     roomId: String,
@@ -151,7 +161,6 @@ fun ChatScreen(
     val safController = rememberSafMediaController(
         onAttachmentReady = { request ->
             chatViewModel.sendAttachment(request)
-            scrollEngine.anchorToLatest()
         },
     )
 
@@ -277,17 +286,142 @@ fun ChatScreen(
 
     val colors = VectogramTheme.colors
     val focusManager = LocalFocusManager.current
-    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val screenHeightPx = with(density) { configuration.screenHeightDp.dp.roundToPx() }
+    val minValidKeyboardPx = with(density) { 150.dp.roundToPx() }
+    val maxValidKeyboardPx = (screenHeightPx * 0.70f).roundToInt().coerceAtLeast(minValidKeyboardPx)
+    val defaultPanelContentHeightPx = with(density) { 292.dp.roundToPx() }
 
-    // Collapse the emoji/sticker panel whenever the system keyboard opens.
-    LaunchedEffect(isImeVisible) {
-        if (isImeVisible && uiState.bottomPanel != ChatBottomPanel.NONE) {
-            chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val imeTargetBottomPx = WindowInsets.imeAnimationTarget.getBottom(density)
+
+    var rememberedKeyboardHeightPx by remember(isLandscape) {
+        mutableIntStateOf(KeyboardHeightMemory.get(context, isLandscape))
+    }
+    var lastOpenedPanelTab by remember { mutableStateOf(ChatBottomPanel.EMOJI) }
+    var isSwitchingToKeyboard by remember { mutableStateOf(false) }
+    var isHidingKeyboardForPanel by remember { mutableStateOf(false) }
+    var previousImeBottomPx by remember { mutableIntStateOf(imeBottomPx) }
+    val inputFocusRequester = remember { FocusRequester() }
+
+    SideEffect {
+        previousImeBottomPx = imeBottomPx
+    }
+
+    if (uiState.bottomPanel != ChatBottomPanel.NONE) {
+        lastOpenedPanelTab = uiState.bottomPanel
+    }
+
+    fun recordKeyboardHeightIfValid(candidatePx: Int) {
+        if (isValidKeyboardHeightPx(candidatePx, navBottomPx, minValidKeyboardPx, maxValidKeyboardPx)) {
+            if (rememberedKeyboardHeightPx != candidatePx) {
+                rememberedKeyboardHeightPx = candidatePx
+                KeyboardHeightMemory.record(context, isLandscape, candidatePx)
+            }
         }
+    }
+
+    // Immediately capture the target soft-keyboard height on API 30+ as soon as IME animation starts,
+    // so even an instant switch to the panel uses the exact real keyboard height.
+    LaunchedEffect(imeTargetBottomPx, isLandscape) {
+        recordKeyboardHeightIfValid(imeTargetBottomPx)
+    }
+
+    // Also capture the settled IME height for API 24-29 and whenever the user changes keyboard
+    // height (e.g., expanding toolbar or switching IME).
+    LaunchedEffect(imeBottomPx, isLandscape) {
+        if (isValidKeyboardHeightPx(imeBottomPx, navBottomPx, minValidKeyboardPx, maxValidKeyboardPx)) {
+            delay(80L)
+            recordKeyboardHeightIfValid(imeBottomPx)
+        }
+    }
+
+    val trayLayout = computeComposerBottomTrayLayout(
+        bottomPanel = uiState.bottomPanel,
+        imeBottomPx = imeBottomPx,
+        previousImeBottomPx = previousImeBottomPx,
+        navBottomPx = navBottomPx,
+        rememberedKeyboardHeightPx = rememberedKeyboardHeightPx,
+        defaultPanelContentHeightPx = defaultPanelContentHeightPx,
+        isSwitchingToKeyboard = isSwitchingToKeyboard,
+        isHidingKeyboardForPanel = isHidingKeyboardForPanel,
+    )
+
+    // Clear keyboard->panel transition flag once the IME finishes sliding out.
+    LaunchedEffect(imeBottomPx, isHidingKeyboardForPanel) {
+        if (!isHidingKeyboardForPanel) return@LaunchedEffect
+        if (imeBottomPx <= navBottomPx) {
+            isHidingKeyboardForPanel = false
+        } else {
+            delay(450L)
+            isHidingKeyboardForPanel = false
+        }
+    }
+
+    // Panel -> Keyboard handoff: keep the panel stationary under the sliding-in IME until the IME
+    // covers the panel (or settles at its full height), then silently dismiss the panel with 0px shift.
+    LaunchedEffect(
+        imeBottomPx,
+        uiState.bottomPanel,
+        isHidingKeyboardForPanel,
+        trayLayout.panelTotalHeightPx,
+    ) {
+        if (uiState.bottomPanel == ChatBottomPanel.NONE || isHidingKeyboardForPanel) return@LaunchedEffect
+        if (shouldSilentlyDismissPanelForIme(
+                bottomPanel = uiState.bottomPanel,
+                isHidingKeyboardForPanel = false,
+                imeBottomPx = imeBottomPx,
+                panelTotalHeightPx = trayLayout.panelTotalHeightPx,
+                minValidKeyboardHeightPx = minValidKeyboardPx,
+                imeSettled = false,
+            )
+        ) {
+            recordKeyboardHeightIfValid(imeBottomPx)
+            isSwitchingToKeyboard = false
+            chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
+        } else if (imeBottomPx >= minValidKeyboardPx) {
+            delay(110L)
+            if (shouldSilentlyDismissPanelForIme(
+                    bottomPanel = uiState.bottomPanel,
+                    isHidingKeyboardForPanel = isHidingKeyboardForPanel,
+                    imeBottomPx = imeBottomPx,
+                    panelTotalHeightPx = trayLayout.panelTotalHeightPx,
+                    minValidKeyboardHeightPx = minValidKeyboardPx,
+                    imeSettled = true,
+                )
+            ) {
+                recordKeyboardHeightIfValid(imeBottomPx)
+                isSwitchingToKeyboard = false
+                chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
+            }
+        }
+    }
+
+    // Fallback when requesting the keyboard on a device with a hardware keyboard (no soft IME pops up).
+    LaunchedEffect(isSwitchingToKeyboard, imeBottomPx) {
+        if (isSwitchingToKeyboard && imeBottomPx <= navBottomPx) {
+            delay(450L)
+            isSwitchingToKeyboard = false
+            if (uiState.bottomPanel != ChatBottomPanel.NONE) {
+                chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
+            }
+        }
+    }
+
+    fun requestSwitchPanelToKeyboard() {
+        if (uiState.bottomPanel == ChatBottomPanel.NONE) return
+        isHidingKeyboardForPanel = false
+        isSwitchingToKeyboard = true
+        inputFocusRequester.requestFocus()
+        keyboardController?.show()
     }
 
     // Pressing Back collapses the emoji/sticker panel first instead of leaving the chat screen.
     BackHandler(enabled = uiState.bottomPanel != ChatBottomPanel.NONE) {
+        isSwitchingToKeyboard = false
+        isHidingKeyboardForPanel = false
         chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
     }
 
@@ -304,12 +438,15 @@ fun ChatScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = colors.chatBackground,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             topBar = {
                 ChatTopBar(
                     roomId = roomId,
                     room = uiState.room,
                     onNavigateBack = {
+                        isSwitchingToKeyboard = false
+                        isHidingKeyboardForPanel = false
                         keyboardController?.hide()
                         focusManager.clearFocus(force = true)
                         chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
@@ -337,6 +474,10 @@ fun ChatScreen(
                     replyingTo = uiState.replyingTo,
                     editingMessage = uiState.editingMessage,
                     bottomPanel = uiState.bottomPanel,
+                    trayLayout = trayLayout,
+                    navBottomPx = navBottomPx,
+                    imeBottomPx = imeBottomPx,
+                    inputFocusRequester = inputFocusRequester,
                     sendByEnter = uiState.preferences.sendByEnter,
                     isSending = uiState.isSending,
                     savedStickerPacks = uiState.savedStickerPacks,
@@ -345,41 +486,51 @@ fun ChatScreen(
                     recentEmojis = uiState.recentEmojis,
                     resolveMxcUrl = { mxc -> chatViewModel.resolveMxcUrl(mxc) },
                     onTextChanged = chatViewModel::onComposerTextChanged,
-                    onSendText = {
-                        chatViewModel.sendCurrentText()
-                        scrollEngine.anchorToLatest()
-                    },
+                    onSendText = chatViewModel::sendCurrentText,
                     onCancelReply = chatViewModel::cancelReply,
                     onCancelEdit = chatViewModel::cancelEdit,
                     onInputActivated = {
                         if (uiState.bottomPanel != ChatBottomPanel.NONE) {
-                            chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
+                            requestSwitchPanelToKeyboard()
                         }
                     },
                     onToggleEmojiStickerPanel = {
-                        val opening = uiState.bottomPanel == ChatBottomPanel.NONE
-                        if (opening) {
-                            focusManager.clearFocus(force = true)
-                            keyboardController?.hide()
+                        if (uiState.bottomPanel == ChatBottomPanel.NONE) {
+                            val currentImePx = maxOf(imeBottomPx, imeTargetBottomPx)
+                            val imeCurrentlyVisible = currentImePx > navBottomPx
+                            if (imeCurrentlyVisible) {
+                                recordKeyboardHeightIfValid(currentImePx)
+                                isHidingKeyboardForPanel = true
+                                isSwitchingToKeyboard = false
+                            } else {
+                                isHidingKeyboardForPanel = false
+                                isSwitchingToKeyboard = false
+                            }
+                            chatViewModel.setBottomPanel(lastOpenedPanelTab)
+                            if (imeCurrentlyVisible) {
+                                // Hide IME without clearing input focus so cursor remains active
+                                // and keyboard slides off to reveal the stationary panel underneath.
+                                keyboardController?.hide()
+                            }
+                        } else {
+                            // Panel is open (icon shows Keyboard) -> slide keyboard up over panel
+                            requestSwitchPanelToKeyboard()
                         }
-                        chatViewModel.toggleBottomPanel(ChatBottomPanel.EMOJI)
                     },
                     onSelectBottomPanelTab = { tab ->
-                        focusManager.clearFocus(force = true)
-                        keyboardController?.hide()
+                        lastOpenedPanelTab = tab
                         chatViewModel.setBottomPanel(tab)
                     },
                     onOpenAttachSheet = {
+                        isSwitchingToKeyboard = false
+                        isHidingKeyboardForPanel = false
                         focusManager.clearFocus(force = true)
                         keyboardController?.hide()
                         chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
                         showAttachSheet = true
                     },
                     onEmojiSelected = chatViewModel::onEmojiSelected,
-                    onStickerSelected = { sticker ->
-                        chatViewModel.sendSticker(sticker)
-                        scrollEngine.anchorToLatest()
-                    },
+                    onStickerSelected = chatViewModel::sendSticker,
                     onStickerLongPress = chatViewModel::toggleFavoriteSticker,
                     onOpenImportStickerPack = { chatViewModel.setShowStickerImportDialog(true) },
                 )
@@ -406,6 +557,7 @@ fun ChatScreen(
                     hasMoreHistory = uiState.hasMoreHistory,
                     onLoadOlder = chatViewModel::loadOlderMessages,
                     initialReadEventId = uiState.initialReadEventId,
+                    scrollToLatestSignal = uiState.scrollToLatestSignal,
                     onVisibleBottomMessageChanged = chatViewModel::onVisibleBottomMessageChanged,
                     modifier = Modifier.fillMaxSize(),
                 ) { item ->

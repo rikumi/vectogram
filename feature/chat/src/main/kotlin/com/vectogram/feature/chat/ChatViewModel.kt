@@ -99,6 +99,7 @@ data class ChatUiState(
     val isSending: Boolean = false,
     val initialReadEventId: String? = null,
     val initialReadResolved: Boolean = false,
+    val scrollToLatestSignal: Long = 0L,
     val notice: ChatNotice? = null,
 )
 
@@ -216,14 +217,23 @@ class ChatViewModel(
         }
     }
 
-    private fun publishMergedTimeline() {
+    private fun publishMergedTimeline(
+        incrementScrollToLatest: Boolean = false,
+        transform: (ChatUiState) -> ChatUiState = { it },
+    ) {
         val isDirect = _uiState.value.room?.isDirect == true
         val merged = computeMergedTimelineLocked(rawTimelineMessages)
         val items = buildChatListItems(messages = merged, isDirectChat = isDirect)
         _uiState.update { state ->
-            state.copy(
+            val updated = transform(state)
+            updated.copy(
                 messages = merged,
                 displayItems = items,
+                scrollToLatestSignal = if (incrementScrollToLatest) {
+                    updated.scrollToLatestSignal + 1L
+                } else {
+                    updated.scrollToLatestSignal
+                },
             )
         }
     }
@@ -474,18 +484,17 @@ class ChatViewModel(
         val replyTarget = state.replyingTo
 
         draftSaveJob?.cancel()
-        _uiState.update {
-            it.copy(
-                composerText = "",
-                replyingTo = null,
-                editingMessage = null,
-            )
-        }
 
         if (editing != null) {
             // Optimistically update edited message body immediately
             optimisticEdits[editing.eventId] = plain to formattedHtml
-            publishMergedTimeline()
+            publishMergedTimeline {
+                it.copy(
+                    composerText = "",
+                    replyingTo = null,
+                    editingMessage = null,
+                )
+            }
 
             viewModelScope.launch {
                 val result = matrixRepository.editMessage(
@@ -526,7 +535,13 @@ class ChatViewModel(
             message = optimisticMsg,
             matchBody = plain,
         )
-        publishMergedTimeline()
+        publishMergedTimeline(incrementScrollToLatest = true) {
+            it.copy(
+                composerText = "",
+                replyingTo = null,
+                editingMessage = null,
+            )
+        }
 
         viewModelScope.launch {
             val result = matrixRepository.sendTextMessage(
@@ -672,7 +687,6 @@ class ChatViewModel(
     fun sendSticker(sticker: StickerItem) {
         val replyTarget = _uiState.value.replyingTo
         val replyToId = replyTarget?.eventId
-        _uiState.update { it.copy(replyingTo = null, activeContextMessage = null) }
 
         val tempId = "optimistic_stk_${++optimisticCounter}_${System.currentTimeMillis()}"
         val (ownId, ownName) = currentOwnIdentity()
@@ -703,7 +717,9 @@ class ChatViewModel(
             message = optimisticStickerMsg,
             matchStickerMxc = sticker.mxcUrl,
         )
-        publishMergedTimeline()
+        publishMergedTimeline(incrementScrollToLatest = true) {
+            it.copy(replyingTo = null, activeContextMessage = null)
+        }
 
         viewModelScope.launch {
             val uploadedResult = stickerRepository.ensureStickerMxcUploaded(sticker)
@@ -741,7 +757,12 @@ class ChatViewModel(
 
     fun sendAttachment(request: AttachmentUploadRequest) {
         val replyToId = _uiState.value.replyingTo?.eventId
-        _uiState.update { it.copy(replyingTo = null) }
+        _uiState.update {
+            it.copy(
+                replyingTo = null,
+                scrollToLatestSignal = it.scrollToLatestSignal + 1L,
+            )
+        }
         viewModelScope.launch {
             val result = matrixRepository.sendAttachment(
                 roomId = roomId,

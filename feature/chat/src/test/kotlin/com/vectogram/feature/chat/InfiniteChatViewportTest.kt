@@ -349,4 +349,138 @@ class InfiniteChatViewportTest {
         assertEquals(-135f, computeBehindParallaxOffsetPx(0.5f, 1080f), 0.1f)
         assertEquals(0f, computeBehindParallaxOffsetPx(1f, 1080f), 0.01f)
     }
+
+    @Test
+    fun `sending message with scrollToLatestSignal docks immediately even when scrolled up and resizing viewport`() {
+        val engine = RelativeScrollEngine(
+            defaultItemHeightPx = 100,
+            topPaddingPx = 20,
+            bottomPaddingPx = 20,
+        )
+        val initial = makeChronologicalItems(60)
+        val viewportBefore = 700
+        engine.syncInLayout(initial, viewportHeightPx = viewportBefore, initialReadEventId = "e_15")
+
+        // User scrolls up into older history
+        engine.applyRelativeScroll(deltaY = 800f, viewportHeightPx = viewportBefore)
+        assertFalse(engine.isNearLatest)
+
+        // User sends a new message while clearing reply preview (viewport expands from 700 -> 820)
+        val optimistic = ChatListItem.MessageItem(
+            message = TimelineMessage(
+                eventId = "optimistic_txt_1",
+                roomId = "!room:matrix.org",
+                senderId = "@bob:matrix.org",
+                senderName = "Bob",
+                isMine = true,
+                timestamp = 1_700_900_000_000L,
+                kind = MessageKind.Text(body = "Hello bottom"),
+            ),
+            groupPosition = BubbleGroupPosition.SINGLE,
+            showSenderHeader = false,
+            showAvatar = false,
+            hasTail = true,
+        )
+        val viewportAfter = 820
+        val updated = initial + optimistic
+        engine.syncInLayout(
+            newChronologicalItems = updated,
+            viewportHeightPx = viewportAfter,
+            initialReadEventId = "e_15",
+            scrollToLatestSignal = 1L,
+        )
+
+        val visible = engine.computeVisibleWindow(viewportAfter)
+        assertEquals("msg_optimistic_txt_1", visible.last().item.stableKey)
+        // Must dock cleanly at viewportAfter - bottomPaddingPx (800f), never pushed off-screen by +deltaH
+        assertEquals(800f, visible.last().bottomPx, 0.5f)
+        assertTrue(engine.isNearLatest)
+        assertFalse(engine.needsSync(updated, "e_15", 1L))
+    }
+
+    @Test
+    fun `replacing optimistic outgoing message with real eventId preserves bottom dock and measured height without jumping back to initialReadEventId`() {
+        val engine = RelativeScrollEngine(
+            defaultItemHeightPx = 100,
+            topPaddingPx = 20,
+            bottomPaddingPx = 20,
+        )
+        val base = makeChronologicalItems(60)
+        val viewportH = 600
+        // Chat opened at read marker e_10 (plenty of unread below)
+        engine.syncInLayout(base, viewportHeightPx = viewportH, initialReadEventId = "e_10")
+
+        // User sends an optimistic message
+        val optimistic = ChatListItem.MessageItem(
+            message = TimelineMessage(
+                eventId = "optimistic_txt_42",
+                roomId = "!room:matrix.org",
+                senderId = "@bob:matrix.org",
+                senderName = "Bob",
+                isMine = true,
+                timestamp = 1_700_900_000_000L,
+                kind = MessageKind.Text(body = "Multi-line\nsent message"),
+            ),
+            groupPosition = BubbleGroupPosition.SINGLE,
+            showSenderHeader = false,
+            showAvatar = false,
+            hasTail = true,
+        )
+        engine.syncInLayout(
+            newChronologicalItems = base + optimistic,
+            viewportHeightPx = viewportH,
+            initialReadEventId = "e_10",
+            scrollToLatestSignal = 1L,
+        )
+        // Record real measured height of optimistic bubble (168px instead of 100px estimate)
+        engine.recordMeasuredHeight("msg_optimistic_txt_42", actualHeightPx = 168, viewportHeightPx = viewportH)
+        val visibleBeforeSwap = engine.computeVisibleWindow(viewportH)
+        assertEquals("msg_optimistic_txt_42", visibleBeforeSwap.last().item.stableKey)
+        assertEquals(580f, visibleBeforeSwap.last().bottomPx, 0.5f)
+        assertEquals(168, visibleBeforeSwap.last().estimatedHeightPx)
+
+        // SDK replaces optimistic_txt_42 with server event $real_server_42 -> old anchor key disappears
+        val realEvent = optimistic.copy(
+            message = optimistic.message.copy(eventId = "\$real_server_42"),
+        )
+        engine.syncInLayout(
+            newChronologicalItems = base + realEvent,
+            viewportHeightPx = viewportH,
+            initialReadEventId = "e_10",
+            scrollToLatestSignal = 1L,
+        )
+
+        val visibleAfterSwap = engine.computeVisibleWindow(viewportH)
+        assertEquals("msg_\$real_server_42", visibleAfterSwap.last().item.stableKey)
+        assertEquals(580f, visibleAfterSwap.last().bottomPx, 0.5f)
+        // Inherited exact measured height -> 0px vertical jitter during swap
+        assertEquals(168, visibleAfterSwap.last().estimatedHeightPx)
+        assertTrue(engine.isNearLatest)
+    }
+
+    @Test
+    fun `removing current anchor while browsing history falls back to neighboring message instead of initialReadEventId`() {
+        val engine = RelativeScrollEngine(
+            defaultItemHeightPx = 100,
+            topPaddingPx = 20,
+            bottomPaddingPx = 20,
+        )
+        val items = makeChronologicalItems(60)
+        val viewportH = 600
+        engine.syncInLayout(items, viewportHeightPx = viewportH, initialReadEventId = "e_5")
+
+        // User scrolls into middle of history
+        engine.applyRelativeScroll(deltaY = -2000f, viewportHeightPx = viewportH)
+        val currentAnchorKey = engine.anchorKey!!
+        assertNotEquals("msg_e_5", currentAnchorKey)
+        assertFalse(engine.isNearLatest)
+
+        // Current anchor item is removed from dataset
+        val filtered = items.filterNot { it.stableKey == currentAnchorKey }
+        engine.syncInLayout(filtered, viewportHeightPx = viewportH, initialReadEventId = "e_5")
+
+        val visibleAfterRemoval = engine.computeVisibleWindow(viewportH)
+        assertTrue(visibleAfterRemoval.none { it.item.stableKey == "msg_e_5" })
+        assertFalse(engine.isNearLatest)
+    }
 }

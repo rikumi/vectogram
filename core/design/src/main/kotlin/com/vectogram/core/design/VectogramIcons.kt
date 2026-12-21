@@ -191,4 +191,53 @@ object VectogramIcons {
             }
         }.build()
     }
+
+    val Keyboard: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Keyboard",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                // Outer rounded rectangle
+                moveTo(4f, 6f)
+                horizontalLineTo(20f)
+                curveTo(21.1f, 6f, 22f, 6.9f, 22f, 8f)
+                verticalLineTo(16f)
+                curveTo(22f, 17.1f, 21.1f, 18f, 20f, 18f)
+                horizontalLineTo(4f)
+                curveTo(2.9f, 18f, 2f, 17.1f, 2f, 16f)
+                verticalLineTo(8f)
+                curveTo(2f, 6.9f, 2.9f, 6f, 4f, 6f)
+                close()
+                // Top row keys
+                moveTo(6f, 9.8f)
+                horizontalLineTo(7f)
+                moveTo(10f, 9.8f)
+                horizontalLineTo(11f)
+                moveTo(14f, 9.8f)
+                horizontalLineTo(15f)
+                moveTo(17.5f, 9.8f)
+                horizontalLineTo(18.5f)
+                // Middle row keys
+                moveTo(6.8f, 12.6f)
+                horizontalLineTo(7.8f)
+                moveTo(10.8f, 12.6f)
+                horizontalLineTo(11.8f)
+                moveTo(14.8f, 12.6f)
+                horizontalLineTo(15.8f)
+                // Space bar
+                moveTo(8f, 15.3f)
+                horizontalLineTo(16f)
+            }
+        }.build()
+    }
 }
