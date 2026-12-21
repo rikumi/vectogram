@@ -3,6 +3,7 @@ package com.vectogram.feature.chat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -19,9 +20,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -63,6 +66,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -272,6 +276,21 @@ fun ChatScreen(
     }
 
     val colors = VectogramTheme.colors
+    val focusManager = LocalFocusManager.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+
+    // Collapse the emoji/sticker panel whenever the system keyboard opens.
+    LaunchedEffect(isImeVisible) {
+        if (isImeVisible && uiState.bottomPanel != ChatBottomPanel.NONE) {
+            chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
+        }
+    }
+
+    // Pressing Back collapses the emoji/sticker panel first instead of leaving the chat screen.
+    BackHandler(enabled = uiState.bottomPanel != ChatBottomPanel.NONE) {
+        chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
+    }
+
     val swipeBackEnabled = uiState.activeContextMessage == null &&
         uiState.lightboxImage == null &&
         uiState.previewSticker == null &&
@@ -290,7 +309,12 @@ fun ChatScreen(
                 ChatTopBar(
                     roomId = roomId,
                     room = uiState.room,
-                    onNavigateBack = onNavigateBack,
+                    onNavigateBack = {
+                        keyboardController?.hide()
+                        focusManager.clearFocus(force = true)
+                        chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
+                        onNavigateBack()
+                    },
                     onOpenProfile = {
                         val currentRoom = uiState.room
                         val dmUser = currentRoom?.directUserId
@@ -327,16 +351,26 @@ fun ChatScreen(
                     },
                     onCancelReply = chatViewModel::cancelReply,
                     onCancelEdit = chatViewModel::cancelEdit,
+                    onInputActivated = {
+                        if (uiState.bottomPanel != ChatBottomPanel.NONE) {
+                            chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
+                        }
+                    },
                     onToggleEmojiStickerPanel = {
                         val opening = uiState.bottomPanel == ChatBottomPanel.NONE
-                        if (opening) keyboardController?.hide()
+                        if (opening) {
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
+                        }
                         chatViewModel.toggleBottomPanel(ChatBottomPanel.EMOJI)
                     },
                     onSelectBottomPanelTab = { tab ->
+                        focusManager.clearFocus(force = true)
                         keyboardController?.hide()
                         chatViewModel.setBottomPanel(tab)
                     },
                     onOpenAttachSheet = {
+                        focusManager.clearFocus(force = true)
                         keyboardController?.hide()
                         chatViewModel.setBottomPanel(ChatBottomPanel.NONE)
                         showAttachSheet = true

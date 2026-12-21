@@ -11,6 +11,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -163,6 +167,7 @@ fun ChatComposerArea(
     onSendText: () -> Unit,
     onCancelReply: () -> Unit,
     onCancelEdit: () -> Unit,
+    onInputActivated: () -> Unit = {},
     onToggleEmojiStickerPanel: () -> Unit,
     onSelectBottomPanelTab: (ChatBottomPanel) -> Unit,
     onOpenAttachSheet: () -> Unit,
@@ -233,6 +238,15 @@ fun ChatComposerArea(
                 )
             }
 
+            val textFieldInteractionSource = remember { MutableInteractionSource() }
+            LaunchedEffect(textFieldInteractionSource) {
+                textFieldInteractionSource.interactions.collect { interaction ->
+                    if (interaction is PressInteraction.Press) {
+                        onInputActivated()
+                    }
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -249,7 +263,14 @@ fun ChatComposerArea(
                 BasicTextField(
                     value = composerText,
                     onValueChange = onTextChanged,
-                    modifier = Modifier.fillMaxWidth(),
+                    interactionSource = textFieldInteractionSource,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { focusState ->
+                            if (focusState.isFocused) {
+                                onInputActivated()
+                            }
+                        },
                     textStyle = TextStyle(
                         color = colors.textPrimary,
                         fontSize = 16.sp,

@@ -47,6 +47,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -316,6 +318,12 @@ fun <T> TelegramSlideNavigationHost(
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val dismissKeyboardState = rememberUpdatedState {
+        keyboardController?.hide()
+        focusManager.clearFocus(force = true)
+    }
     val saveableStateHolder = rememberSaveableStateHolder()
     val exclusionRegistry = remember { SwipeBackExclusionRegistry() }
     val blockerRegistry = remember { SwipeBackBlockerRegistry() }
@@ -330,6 +338,7 @@ fun <T> TelegramSlideNavigationHost(
 
     // Android 14 / 15 / 16 Predictive Back Gesture: uses the EXACT same animation as swipe-back!
     PredictiveBackHandler(enabled = behindEntry != null && !blockerRegistry.isBlocked) { progressFlow ->
+        dismissKeyboardState.value()
         isPredictiveBackActive = true
         val width = backStack.containerWidthPx.coerceAtLeast(1f)
         try {
@@ -432,6 +441,7 @@ fun <T> TelegramSlideNavigationHost(
                                 }
                                 if (totalDx > touchSlop && totalDx > abs(totalDy) * 1.15f) {
                                     lockedRightSwipe = true
+                                    dismissKeyboardState.value()
                                     change.consume()
                                     velocityTracker.addPosition(change.uptimeMillis, change.position)
                                     val w = backStack.containerWidthPx.coerceAtLeast(1f)
