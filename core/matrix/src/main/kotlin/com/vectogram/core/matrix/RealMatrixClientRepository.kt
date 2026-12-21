@@ -142,6 +142,7 @@ class RealMatrixClientRepository(
     private val clientMutex = Mutex()
     private val roomListMutex = Mutex()
     private val timelineMapMutex = Mutex()
+    private val verificationMutex = Mutex()
 
     private val _authState = MutableStateFlow<AuthSessionState>(AuthSessionState.Loading)
     override val authState: StateFlow<AuthSessionState> = _authState.asStateFlow()
@@ -203,6 +204,7 @@ class RealMatrixClientRepository(
     private val attemptedDirectRoomAvatarFetches = ConcurrentHashMap.newKeySet<String>()
     private var refreshRoomsJob: Job? = null
     private var syncRestartJob: Job? = null
+    private var verificationControllerRetryJob: Job? = null
     private var syncRestartAttempts: Int = 0
     @Volatile
     private var lastSyncServiceState: SyncServiceState = SyncServiceState.IDLE
@@ -290,6 +292,7 @@ class RealMatrixClientRepository(
     // -------------------------------------------------------------------------
 
     override suspend fun restoreSession(): Boolean = withContext(Dispatchers.IO) {
+        runCatching { org.matrix.rustsdk.Android.ensureInitialized(appContext) }
         val restoredClient = clientMutex.withLock {
             // Reuse already-active client across Activity recreations (e.g. language switch)
             val existing = matrixClient
@@ -346,6 +349,7 @@ class RealMatrixClientRepository(
         if (!slidingSyncOk) {
             startLegacySyncV2(client, hs)
         }
+        ensureVerificationControllerAsync(client)
         refreshRoomSummaries()
         val updatedSession = buildUserSession(client)
         if (_authState.value is AuthSessionState.Ready) {
@@ -362,6 +366,7 @@ class RealMatrixClientRepository(
         username: String,
         password: String,
     ): LoginResult = withContext(Dispatchers.IO) {
+        runCatching { org.matrix.rustsdk.Android.ensureInitialized(appContext) }
         val normalizedHs = discoverHomeserver(homeserver).getOrElse {
             return@withContext LoginResult.Error(it.message ?: "Homeserver discovery failed")
         }
@@ -442,6 +447,7 @@ class RealMatrixClientRepository(
         if (!slidingSyncOk) {
             startLegacySyncV2(client, hs)
         }
+        ensureVerificationControllerAsync(client)
 
         _authState.value = AuthSessionState.SyncingInitial(
             progress = 0.85f,
@@ -522,7 +528,21 @@ class RealMatrixClientRepository(
                 otherDeviceId = null,
                 isIncoming = false,
             )
-            controller.requestDeviceVerification()
+            runCatching {
+                controller.requestDeviceVerification()
+            }.recoverCatching { err ->
+                if (err.message?.contains("ongoing", ignoreCase = true) == true) {
+                    runCatching { controller.cancelVerification() }
+                    controller.requestDeviceVerification()
+                } else {
+                    throw err
+                }
+            }.getOrThrow()
+        }.onFailure { err ->
+            android.util.Log.w("VectogramVerify", "requestSelfVerification failed", err)
+            _verificationState.value = VerificationState.Failed(
+                err.message?.takeIf { it.isNotBlank() } ?: "Verification request failed",
+            )
         }
     }
 
@@ -539,7 +559,21 @@ class RealMatrixClientRepository(
                 otherDeviceId = null,
                 isIncoming = false,
             )
-            controller.requestUserVerification(userId)
+            runCatching {
+                controller.requestUserVerification(userId)
+            }.recoverCatching { err ->
+                if (err.message?.contains("ongoing", ignoreCase = true) == true) {
+                    runCatching { controller.cancelVerification() }
+                    controller.requestUserVerification(userId)
+                } else {
+                    throw err
+                }
+            }.getOrThrow()
+        }.onFailure { err ->
+            android.util.Log.w("VectogramVerify", "requestUserVerification failed for $userId", err)
+            _verificationState.value = VerificationState.Failed(
+                err.message?.takeIf { it.isNotBlank() } ?: "Verification request failed",
+            )
         }
     }
 
@@ -548,18 +582,40 @@ class RealMatrixClientRepository(
             val client = requireClient()
             val controller = ensureVerificationController(client)
             val incoming = pendingIncomingVerification
+            val targetFlow = flowId.ifBlank { incoming?.flowId ?: currentFlowId }.ifBlank { "active" }
+            currentFlowId = targetFlow
+
             if (incoming != null) {
-                val targetFlow = flowId.ifBlank { incoming.flowId }
+                // Step 1: Register the incoming request as active on the Rust controller.
                 runCatching {
                     controller.acknowledgeVerificationRequest(incoming.senderProfile.userId, targetFlow)
-                }.onFailure {
-                    controller.acceptVerificationRequest()
-                }
-            } else {
-                controller.acceptVerificationRequest()
+                }.recoverCatching { err ->
+                    if (err.message?.contains("ongoing", ignoreCase = true) == true) {
+                        runCatching { controller.cancelVerification() }
+                        controller.acknowledgeVerificationRequest(incoming.senderProfile.userId, targetFlow)
+                    } else {
+                        throw err
+                    }
+                }.getOrThrow()
+                pendingIncomingVerification = null
             }
-            currentFlowId = flowId.ifBlank { currentFlowId }
-            _verificationState.value = VerificationState.Ready(currentFlowId)
+
+            // Step 2: Actually send `m.key.verification.ready` (SAS v1) to the peer device.
+            controller.acceptVerificationRequest()
+
+            // Do not overwrite if peer immediately transitioned into ShowingSas / Completed.
+            val current = _verificationState.value
+            if (current !is VerificationState.ShowingSas &&
+                current !is VerificationState.WaitingForOther &&
+                current !is VerificationState.Completed
+            ) {
+                _verificationState.value = VerificationState.Ready(targetFlow)
+            }
+        }.onFailure { err ->
+            android.util.Log.w("VectogramVerify", "acceptVerification failed", err)
+            _verificationState.value = VerificationState.Failed(
+                err.message?.takeIf { it.isNotBlank() } ?: "Failed to accept verification",
+            )
         }
     }
 
@@ -569,18 +625,32 @@ class RealMatrixClientRepository(
             val controller = ensureVerificationController(client)
             if (flowId.isNotBlank()) currentFlowId = flowId
             controller.startSasVerification()
+        }.onFailure { err ->
+            android.util.Log.w("VectogramVerify", "startSasVerification failed", err)
+            val current = _verificationState.value
+            if (current !is VerificationState.ShowingSas && current !is VerificationState.Completed) {
+                _verificationState.value = VerificationState.Failed(
+                    err.message?.takeIf { it.isNotBlank() } ?: "Failed to start SAS verification",
+                )
+            }
         }
     }
 
     override suspend fun confirmSasMatch(flowId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val previousState = _verificationState.value
         runCatching {
             val client = requireClient()
             val controller = ensureVerificationController(client)
-            val activeFlow = flowId.ifBlank { currentFlowId }
+            val activeFlow = flowId.ifBlank { currentFlowId }.ifBlank { "active" }
             if (_verificationState.value !is VerificationState.Completed) {
                 _verificationState.value = VerificationState.WaitingForOther(activeFlow)
             }
             controller.approveVerification()
+        }.onFailure { err ->
+            android.util.Log.w("VectogramVerify", "confirmSasMatch failed", err)
+            if (_verificationState.value is VerificationState.WaitingForOther) {
+                _verificationState.value = previousState
+            }
         }
     }
 
@@ -588,16 +658,31 @@ class RealMatrixClientRepository(
         runCatching {
             val client = requireClient()
             val controller = ensureVerificationController(client)
-            controller.declineVerification()
+            runCatching { controller.declineVerification() }
+                .onFailure { runCatching { controller.cancelVerification() } }
+            pendingIncomingVerification = null
             _verificationState.value = VerificationState.Cancelled("Emojis did not match")
         }
     }
 
     override suspend fun cancelVerification(flowId: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val client = requireClient()
-            val controller = ensureVerificationController(client)
-            controller.cancelVerification()
+            val client = matrixClient
+            val controller = verificationController ?: client?.let { runCatching { ensureVerificationController(it) }.getOrNull() }
+            val incoming = pendingIncomingVerification
+            pendingIncomingVerification = null
+            if (controller != null) {
+                if (incoming != null) {
+                    // Incoming request must be acknowledged before the SDK can send a cancel event.
+                    runCatching {
+                        controller.acknowledgeVerificationRequest(
+                            incoming.senderProfile.userId,
+                            flowId.ifBlank { incoming.flowId },
+                        )
+                    }
+                }
+                runCatching { controller.cancelVerification() }
+            }
             _verificationState.value = VerificationState.Cancelled("Cancelled by user")
         }
     }
@@ -1433,10 +1518,18 @@ class RealMatrixClientRepository(
             val resolvedMxcUrl = sticker.mxcUrl?.takeIf { it.startsWith("mxc://") } ?: run {
                 val bytes = readStickerBytesForUpload(sticker)
                     ?: throw IllegalStateException("Sticker has no mxcUrl, local cache file, or downloadable remoteUrl")
+                val mime = sticker.mimeType.ifBlank { "image/webp" }
+                val ext = when (mime.lowercase().substringBefore(';').trim()) {
+                    "video/webm" -> "webm"
+                    "image/png" -> "png"
+                    "image/gif" -> "gif"
+                    "image/jpeg", "image/jpg" -> "jpg"
+                    else -> "webp"
+                }
                 uploadMediaBytes(
                     bytes = bytes,
-                    fileName = "${sticker.id.ifBlank { "sticker" }}.webp",
-                    mimeType = sticker.mimeType.ifBlank { "image/webp" },
+                    fileName = "${sticker.id.ifBlank { "sticker" }}.$ext",
+                    mimeType = mime,
                 ).getOrThrow()
             }
 
@@ -1640,26 +1733,41 @@ class RealMatrixClientRepository(
     private suspend fun buildClient(homeserverUrl: String): Client {
         org.matrix.rustsdk.Android.ensureInitialized(appContext)
         val systemProxy = resolveSystemHttpProxy(homeserverUrl)
-        val builder = ClientBuilder()
-            .homeserverUrl(homeserverUrl)
-            .sessionPaths(
-                dataPath = sessionStorage.dataDir.absolutePath,
-                cachePath = sessionStorage.cacheDir.absolutePath,
-            )
-            .slidingSyncVersionBuilder(SlidingSyncVersionBuilder.DISCOVER)
-            .autoEnableBackups(true)
-            .autoEnableCrossSigning(true)
-            .backupDownloadStrategy(BackupDownloadStrategy.AFTER_DECRYPTION_FAILURE)
-            .decryptionSettings(DecryptionSettings(TrustRequirement.UNTRUSTED))
-            .enableAutomaticBackPagination(true)
-        if (systemProxy != null) {
-            builder.httpSettings(
-                org.matrix.rustcomponents.sdk.HttpSettings(
-                    proxy = systemProxy,
-                ),
-            )
+
+        suspend fun create(proxyUrl: String?): Client {
+            val builder = ClientBuilder()
+                .homeserverUrl(homeserverUrl)
+                .sessionPaths(
+                    dataPath = sessionStorage.dataDir.absolutePath,
+                    cachePath = sessionStorage.cacheDir.absolutePath,
+                )
+                .slidingSyncVersionBuilder(SlidingSyncVersionBuilder.DISCOVER)
+                .autoEnableBackups(true)
+                .autoEnableCrossSigning(true)
+                .backupDownloadStrategy(BackupDownloadStrategy.AFTER_DECRYPTION_FAILURE)
+                .decryptionSettings(DecryptionSettings(TrustRequirement.UNTRUSTED))
+                .enableAutomaticBackPagination(true)
+            if (proxyUrl != null) {
+                builder.httpSettings(
+                    org.matrix.rustcomponents.sdk.HttpSettings(
+                        proxy = proxyUrl,
+                    ),
+                )
+            }
+            return builder.build()
         }
-        return builder.build()
+
+        return if (systemProxy != null) {
+            runCatching { create(systemProxy) }.getOrElse { err ->
+                android.util.Log.w(
+                    "VectogramClient",
+                    "ClientBuilder failed with system proxy ($systemProxy), retrying without proxy: ${err.message}",
+                )
+                create(null)
+            }
+        } else {
+            create(null)
+        }
     }
 
     private fun resolveSystemHttpProxy(targetUrl: String): String? {
@@ -1668,8 +1776,15 @@ class RealMatrixClientRepository(
             val proxies = java.net.ProxySelector.getDefault()?.select(uri).orEmpty()
             val proxy = proxies.firstOrNull { it.type() != java.net.Proxy.Type.DIRECT }
             val addr = proxy?.address() as? java.net.InetSocketAddress ?: return@runCatching null
+            val rawHost = addr.hostString?.trim().orEmpty()
+            if (rawHost.isEmpty() || addr.port !in 1..65535) return@runCatching null
+            val formattedHost = if (rawHost.contains(':') && !rawHost.startsWith("[")) {
+                "[$rawHost]"
+            } else {
+                rawHost
+            }
             val scheme = if (proxy.type() == java.net.Proxy.Type.SOCKS) "socks5" else "http"
-            "$scheme://${addr.hostString}:${addr.port}"
+            "$scheme://$formattedHost:${addr.port}"
         }.getOrNull()
     }
 
@@ -1685,6 +1800,8 @@ class RealMatrixClientRepository(
         refreshRoomsJob = null
         syncRestartJob?.cancel()
         syncRestartJob = null
+        verificationControllerRetryJob?.cancel()
+        verificationControllerRetryJob = null
         syncRestartAttempts = 0
         lastSyncServiceState = SyncServiceState.IDLE
 
@@ -1707,6 +1824,7 @@ class RealMatrixClientRepository(
         runCatching { allRoomsList?.destroy() }
         runCatching { roomListService?.destroy() }
         runCatching { syncService?.destroy() }
+        runCatching { verificationController?.setDelegate(null) }
         runCatching { verificationController?.destroy() }
         runCatching { matrixClient?.destroy() }
 
@@ -1744,7 +1862,12 @@ class RealMatrixClientRepository(
                         SyncServiceState.RUNNING -> {
                             syncRestartAttempts = 0
                             syncRestartJob?.cancel()
-                            scope.launch { applyRoomSubscriptions() }
+                            scope.launch {
+                                applyRoomSubscriptions()
+                                if (verificationController == null) {
+                                    runCatching { ensureVerificationController(client) }
+                                }
+                            }
                             scheduleRoomRefresh()
                         }
                         SyncServiceState.ERROR,
@@ -2063,6 +2186,9 @@ class RealMatrixClientRepository(
                         isVerified = status == SdkVerificationState.VERIFIED,
                         recoveryState = mapRecoveryState(encryption.recoveryState()),
                     )
+                    if (verificationController == null) {
+                        runCatching { ensureVerificationController(client) }
+                    }
                 }
             }
         })
@@ -2080,86 +2206,144 @@ class RealMatrixClientRepository(
         })
         registerTaskHandle(recoveryHandle)
 
-        runCatching { ensureVerificationController(client) }
+        ensureVerificationControllerAsync(client)
+    }
+
+    private fun ensureVerificationControllerAsync(client: Client) {
+        if (verificationController != null) return
+        if (verificationControllerRetryJob?.isActive == true) return
+        verificationControllerRetryJob = scope.launch {
+            val delaysMs = longArrayOf(0L, 1_500L, 3_500L, 6_000L)
+            for (waitMs in delaysMs) {
+                if (matrixClient !== client || verificationController != null) return@launch
+                if (waitMs > 0L) delay(waitMs)
+                val ok = runCatching { ensureVerificationController(client) }.isSuccess
+                if (ok) return@launch
+            }
+        }
     }
 
     private suspend fun ensureVerificationController(client: Client): SessionVerificationController {
         verificationController?.let { return it }
-        val controller = client.getSessionVerificationController()
-        controller.setDelegate(object : SessionVerificationControllerDelegate {
-            override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) {
-                pendingIncomingVerification = details
-                currentFlowId = details.flowId
-                _verificationState.value = VerificationState.Requested(
-                    flowId = details.flowId,
-                    otherUserId = details.senderProfile.userId,
-                    otherDeviceId = details.deviceId,
-                    isIncoming = true,
-                )
-            }
+        return verificationMutex.withLock {
+            verificationController?.let { return@withLock it }
+            val controller = runCatching {
+                client.getSessionVerificationController()
+            }.recoverCatching {
+                // On fresh logins, own user identity may still be finishing E2EE initialization.
+                withTimeoutOrNull(4_000L) {
+                    runCatching { client.encryption().waitForE2eeInitializationTasks() }
+                }
+                client.getSessionVerificationController()
+            }.getOrThrow()
 
-            override fun didAcceptVerificationRequest() {
-                _verificationState.value = VerificationState.Ready(
-                    flowId = currentFlowId.ifBlank { "active" },
-                )
-            }
-
-            override fun didStartSasVerification() {
-                if (_verificationState.value !is VerificationState.ShowingSas) {
-                    _verificationState.value = VerificationState.Ready(
-                        flowId = currentFlowId.ifBlank { "active" },
+            controller.setDelegate(object : SessionVerificationControllerDelegate {
+                override fun didReceiveVerificationRequest(details: SessionVerificationRequestDetails) {
+                    pendingIncomingVerification = details
+                    currentFlowId = details.flowId
+                    val deviceLabel = details.deviceDisplayName
+                        ?.takeIf { it.isNotBlank() && it != details.deviceId }
+                        ?.let { "$it (${details.deviceId})" }
+                        ?: details.deviceId
+                    _verificationState.value = VerificationState.Requested(
+                        flowId = details.flowId,
+                        otherUserId = details.senderProfile.userId,
+                        otherDeviceId = deviceLabel,
+                        isIncoming = true,
                     )
                 }
-            }
 
-            override fun didReceiveVerificationData(data: SessionVerificationData) {
-                val activeFlow = currentFlowId.ifBlank { "active" }
-                when (data) {
-                    is SessionVerificationData.Emojis -> {
-                        val emojis = data.emojis.map { emoji ->
-                            SasEmoji(
-                                symbol = emoji.symbol(),
-                                description = emoji.description(),
+                override fun didAcceptVerificationRequest() {
+                    val activeFlow = currentFlowId.ifBlank { "active" }
+                    val current = _verificationState.value
+                    if (current !is VerificationState.ShowingSas &&
+                        current !is VerificationState.WaitingForOther &&
+                        current !is VerificationState.Completed
+                    ) {
+                        _verificationState.value = VerificationState.Ready(flowId = activeFlow)
+                        // Automatically start SAS key exchange once the peer accepts our request,
+                        // matching Element X / Telegram smooth verification UX.
+                        scope.launch {
+                            runCatching { controller.startSasVerification() }
+                                .onFailure { err ->
+                                    android.util.Log.w("VectogramVerify", "Auto startSasVerification failed", err)
+                                }
+                        }
+                    }
+                }
+
+                override fun didStartSasVerification() {
+                    val current = _verificationState.value
+                    if (current !is VerificationState.ShowingSas &&
+                        current !is VerificationState.WaitingForOther &&
+                        current !is VerificationState.Completed
+                    ) {
+                        _verificationState.value = VerificationState.Ready(
+                            flowId = currentFlowId.ifBlank { "active" },
+                        )
+                    }
+                }
+
+                override fun didReceiveVerificationData(data: SessionVerificationData) {
+                    val activeFlow = currentFlowId.ifBlank { "active" }
+                    when (data) {
+                        is SessionVerificationData.Emojis -> {
+                            val emojis = data.emojis.map { emoji ->
+                                SasEmoji(
+                                    symbol = emoji.symbol(),
+                                    description = emoji.description(),
+                                )
+                            }
+                            _verificationState.value = VerificationState.ShowingSas(
+                                flowId = activeFlow,
+                                emojis = emojis,
                             )
                         }
-                        _verificationState.value = VerificationState.ShowingSas(
-                            flowId = activeFlow,
-                            emojis = emojis,
-                        )
-                    }
 
-                    is SessionVerificationData.Decimals -> {
-                        _verificationState.value = VerificationState.ShowingSas(
-                            flowId = activeFlow,
-                            emojis = emptyList(),
-                            decimals = data.values.map { it.toInt() },
-                        )
+                        is SessionVerificationData.Decimals -> {
+                            _verificationState.value = VerificationState.ShowingSas(
+                                flowId = activeFlow,
+                                emojis = emptyList(),
+                                decimals = data.values.map { it.toInt() },
+                            )
+                        }
                     }
                 }
-            }
 
-            override fun didFail() {
-                _verificationState.value = VerificationState.Failed("Verification failed")
-            }
-
-            override fun didCancel() {
-                val cancelInfo = runCatching {
-                    controller.sasCancelInfo() ?: controller.requestCancelInfo()
-                }.getOrNull()
-                val reason = cancelInfo?.reason?.takeIf { it.isNotBlank() } ?: "Verification cancelled"
-                _verificationState.value = VerificationState.Cancelled(reason)
-            }
-
-            override fun didFinish() {
-                pendingIncomingVerification = null
-                _verificationState.value = VerificationState.Completed
-                scope.launch {
-                    runCatching { refreshSecurityStatusInternal(client) }
+                override fun didFail() {
+                    pendingIncomingVerification = null
+                    val cancelInfo = runCatching {
+                        controller.sasCancelInfo() ?: controller.requestCancelInfo()
+                    }.getOrNull()
+                    val reason = cancelInfo?.reason?.takeIf { it.isNotBlank() } ?: "Verification failed"
+                    _verificationState.value = VerificationState.Failed(reason)
                 }
-            }
-        })
-        verificationController = controller
-        return controller
+
+                override fun didCancel() {
+                    pendingIncomingVerification = null
+                    val cancelInfo = runCatching {
+                        controller.sasCancelInfo() ?: controller.requestCancelInfo()
+                    }.getOrNull()
+                    val reason = cancelInfo?.reason?.takeIf { it.isNotBlank() } ?: "Verification cancelled"
+                    _verificationState.value = VerificationState.Cancelled(reason)
+                }
+
+                override fun didFinish() {
+                    pendingIncomingVerification = null
+                    _verificationState.value = VerificationState.Completed
+                    scope.launch {
+                        withTimeoutOrNull(3_000L) {
+                            runCatching { client.encryption().waitForE2eeInitializationTasks() }
+                        }
+                        runCatching { refreshSecurityStatusInternal(client) }
+                        delay(1_200L)
+                        runCatching { refreshSecurityStatusInternal(client) }
+                    }
+                }
+            })
+            verificationController = controller
+            controller
+        }
     }
 
     private suspend fun refreshSecurityStatusInternal(client: Client) {

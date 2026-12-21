@@ -8,3 +8,6 @@
 -keep class * extends com.sun.jna.PointerType { *; }
 -keep,includedescriptorclasses class org.matrix.rustsdk.** { *; }
 -keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }
+-keepclassmembers class org.rustls.platformverifier.** { *; }
+-keep class org.matrix.rustcomponents.sdk.SessionVerificationControllerDelegate { *; }
+-keep class * implements org.matrix.rustcomponents.sdk.SessionVerificationControllerDelegate { *; }

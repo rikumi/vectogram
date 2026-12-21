@@ -304,7 +304,6 @@ private fun RequestedVerificationContent(
         ) {
             OutlinedButton(
                 onClick = onCancel,
-                enabled = !isBusy,
                 modifier = Modifier
                     .weight(1f)
                     .height(46.dp),
@@ -381,7 +380,6 @@ private fun RequestedVerificationContent(
 
         OutlinedButton(
             onClick = onCancel,
-            enabled = !isBusy,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(46.dp),

@@ -60,23 +60,28 @@ internal object CertificateVerifier {
     private const val TAG = "rustls-platform-verifier-android"
 
     private fun createTrustManager(keystore: KeyStore?): X509TrustManagerExtensions? {
-        // This can never throw since the default algorithm is used.
-        val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-
-        factory.init(keystore)
-
-        val availableTrustManagers = try {
-            factory.trustManagers
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "exception thrown creating a TrustManager: $e")
-            return null
+        fun tryBuild(store: KeyStore?): X509TrustManagerExtensions? {
+            return try {
+                val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                factory.init(store)
+                factory.trustManagers.firstNotNullOfOrNull { manager ->
+                    (manager as? X509TrustManager)?.let { X509TrustManagerExtensions(it) }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "exception thrown creating a TrustManager (keystore=${store?.type}): $e")
+                null
+            }
         }
 
-        for (manager in availableTrustManagers) {
-            if (manager is X509TrustManager) {
-                // Kotlin ensures this can't throw at runtime since it knows that
-                // it must be the correct type by now.
-                return X509TrustManagerExtensions(manager)
+        // Prefer the explicit AndroidCAStore when available, falling back to the platform default
+        // TrustManager (keystore = null) if AndroidCAStore fails on a customized ROM.
+        val primary = tryBuild(keystore)
+        if (primary != null) return primary
+        if (keystore != null) {
+            val fallback = tryBuild(null)
+            if (fallback != null) {
+                Log.w(TAG, "falling back to default Android TrustManager")
+                return fallback
             }
         }
 
@@ -85,23 +90,29 @@ internal object CertificateVerifier {
     }
 
     private fun makeLazyTrustManager(keystore: KeyStore?): Lazy<X509TrustManagerExtensions?> {
-        // Ensure the keystore is loaded. Since all of the trust managers are initialized in a
-        // `Lazy`, this will only run once.
-        keystore?.load(null)
-
-        return lazy { createTrustManager(keystore) }
+        return lazy {
+            if (keystore != null) {
+                try {
+                    keystore.load(null)
+                } catch (e: Exception) {
+                    Log.w(TAG, "failed to load keystore ${keystore.type}, falling back to default TrustManager: $e")
+                    return@lazy createTrustManager(null)
+                }
+            }
+            createTrustManager(keystore)
+        }
     }
 
     // -- Test only --
-    // Ideally, all of this will be optimized out at compile time due to not being accessed
-    // in release builds.
+    // Lazily initialized so release class initialization never touches an unused mock KeyStore.
 
-    @get:Synchronized
-    private val mockKeystore: KeyStore = KeyStore.getInstance(KeyStore.getDefaultType())
+    private val mockKeystore: KeyStore by lazy {
+        KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null) }
+    }
 
     @get:Synchronized
     private var mockTrustManager: Lazy<X509TrustManagerExtensions?> =
-        makeLazyTrustManager(mockKeystore)
+        lazy { createTrustManager(mockKeystore) }
 
     @JvmStatic
     private fun addMockRoot(root: ByteArray) {
@@ -170,7 +181,7 @@ internal object CertificateVerifier {
     @get:Synchronized
     private val systemKeystore: KeyStore? = try {
         KeyStore.getInstance("AndroidCAStore")
-    } catch (_: KeyStoreException) {
+    } catch (_: Exception) {
         null
     }
 
@@ -260,7 +271,7 @@ internal object CertificateVerifier {
         // Only perform revocation validation when the server explicitly stapled an OCSP response.
         // Online OCSP/CRL fetches from PKIXRevocationChecker frequently fail or time out on Android
         // networks and can falsely fail on Android 14+ APEX trust stores (matching Element X Android).
-        if (ocspResponse != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        if (ocspResponse != null && keystore != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
                 val parameters = PKIXBuilderParameters(keystore, null)
                 val validator = CertPathValidator.getInstance("PKIX")

@@ -31,6 +31,9 @@
 # Direct JNI bridges called from libmatrix_sdk_ffi.so
 -keep,includedescriptorclasses class org.matrix.rustsdk.** { *; }
 -keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }
+-keepclassmembers class org.rustls.platformverifier.** { *; }
+-keep class org.matrix.rustcomponents.sdk.SessionVerificationControllerDelegate { *; }
+-keep class * implements org.matrix.rustcomponents.sdk.SessionVerificationControllerDelegate { *; }
 
 -dontwarn com.sun.jna.**
 -dontwarn java.awt.**
